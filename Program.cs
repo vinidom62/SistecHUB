@@ -31,6 +31,7 @@ static class Program
         {
             AppDebugLog.InstallGlobalHandlers();
             ApplicationConfiguration.Initialize();
+            AppThemeManager.Initialize();
             var settings = AppSettingsStore.Load();
             var serverUrl = settings.RemotoServerUrl;
 
@@ -172,8 +173,11 @@ static class Program
             var arg = args[i];
             if (arg.StartsWith("sistechub://remoto/", StringComparison.OrdinalIgnoreCase))
             {
-                var id = arg.Substring("sistechub://remoto/".Length).Trim().TrimEnd('/');
-                id = id.Replace(" ", "").Replace("-", "");
+                var raw = Uri.UnescapeDataString(arg.Substring("sistechub://remoto/".Length));
+                var cutIdx = raw.IndexOfAny(['?', '#']);
+                if (cutIdx >= 0)
+                    raw = raw[..cutIdx];
+                var id = raw.Trim().TrimEnd('/').Replace(" ", "").Replace("-", "");
                 if (!string.IsNullOrEmpty(id))
                     return id;
             }
