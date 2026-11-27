@@ -554,14 +554,31 @@
                     <TextBlock x:Name="TxtBrandFallback" Text="SISTEC" FontSize="18" FontWeight="ExtraBold" Foreground="White" VerticalAlignment="Center"/>
                 </StackPanel>
 
-                <!-- Status da Conexão -->
-                <Border x:Name="StatusBadge" Grid.Column="1" Margin="16,0,0,0" Background="{StaticResource BgControl}"
-                        BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="14" Padding="12,5" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#EF4444" Margin="0,0,8,0"/>
-                        <TextBlock x:Name="LblStatusText" Text="Desconectado" Foreground="{StaticResource TextMain}" FontSize="12" FontWeight="SemiBold"/>
-                    </StackPanel>
-                </Border>
+                <!-- Status da Conexão e Latência -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                    <Border x:Name="StatusBadge" Background="{StaticResource BgControl}"
+                            BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="14" Padding="12,5" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#EF4444" Margin="0,0,8,0"/>
+                            <TextBlock x:Name="LblStatusText" Text="Desconectado" Foreground="{StaticResource TextMain}" FontSize="12" FontWeight="SemiBold"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Indicador de Latência até o Host -->
+                    <Border x:Name="LatencyBadge" Visibility="Collapsed" Margin="8,0,0,0" Background="{StaticResource BgControl}"
+                            BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="14" Padding="10,5" VerticalAlignment="Center"
+                            ToolTip="Medindo latência até o host remoto...">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" Height="13" Margin="0,0,7,0">
+                                <Rectangle x:Name="LatBar1" Width="2.5" Height="4" RadiusX="1" RadiusY="1" Fill="#475569" VerticalAlignment="Bottom" Margin="0,0,1.5,0"/>
+                                <Rectangle x:Name="LatBar2" Width="2.5" Height="7" RadiusX="1" RadiusY="1" Fill="#475569" VerticalAlignment="Bottom" Margin="0,0,1.5,0"/>
+                                <Rectangle x:Name="LatBar3" Width="2.5" Height="10" RadiusX="1" RadiusY="1" Fill="#475569" VerticalAlignment="Bottom" Margin="0,0,1.5,0"/>
+                                <Rectangle x:Name="LatBar4" Width="2.5" Height="13" RadiusX="1" RadiusY="1" Fill="#475569" VerticalAlignment="Bottom"/>
+                            </StackPanel>
+                            <TextBlock x:Name="LblLatencyText" Text="-- ms" Foreground="{StaticResource TextMuted}" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
 
                 <!-- Seletor de Abas (Centralizado) -->
                 <Border Grid.Column="2" HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -661,6 +678,68 @@
                             </Border>
                         </Popup>
 
+                        <!-- Qualidade de Imagem e Taxa de Quadros (FPS) -->
+                        <Button x:Name="BtnVideoQuality" Click="BtnVideoQuality_Click" IsEnabled="False"
+                                Height="36" Padding="10,0" Margin="0,0,6,0"
+                                Background="#1E293B" Foreground="#E2E8F0" BorderBrush="#475569" BorderThickness="1"
+                                ToolTip="Qualidade de imagem e FPS (Automático)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path x:Name="PathVideoQuality"
+                                      Data="M 4,6 H 20 M 4,12 H 20 M 4,18 H 20 M 8,3.5 V 8.5 M 16,9.5 V 14.5 M 11,15.5 V 20.5"
+                                      Stroke="#E2E8F0" StrokeThickness="1.7"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                      Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock x:Name="LblVideoQualityBadge" Text="Auto" FontSize="11.5" FontWeight="SemiBold"
+                                           Foreground="#E2E8F0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Popup x:Name="PopupVideoQuality" PlacementTarget="{Binding ElementName=BtnVideoQuality}" Placement="Bottom"
+                               StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade"
+                               Closed="PopupVideoQuality_Closed">
+                            <Border Margin="0,6,12,12" Padding="14,12" Width="288" Background="{DynamicResource Theme.CardBg}"
+                                    BorderBrush="{DynamicResource Theme.BorderStrong}" BorderThickness="1" CornerRadius="10">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="20" ShadowDepth="4" Opacity="0.18" Color="Black"/>
+                                </Border.Effect>
+                                <StackPanel>
+                                    <TextBlock Text="QUALIDADE DA IMAGEM" Style="{StaticResource FieldLabel}" Margin="2,0,0,8"/>
+                                    <UniformGrid x:Name="PnlQualityOptions" Columns="3" Margin="0,0,0,12">
+                                        <Button Tag="auto" Content="Auto" Click="BtnQualityOption_Click" Height="32" Padding="6,0" Margin="2" FontSize="12" ToolTip="Ajuste automático conforme a rede"/>
+                                        <Button Tag="95" Content="95%" Click="BtnQualityOption_Click" Height="32" Padding="6,0" Margin="2" FontSize="12" ToolTip="Qualidade máxima (95% JPEG, resolução nativa)"/>
+                                        <Button Tag="80" Content="80%" Click="BtnQualityOption_Click" Height="32" Padding="6,0" Margin="2" FontSize="12" ToolTip="Alta qualidade (80% JPEG, resolução nativa)"/>
+                                        <Button Tag="65" Content="65%" Click="BtnQualityOption_Click" Height="32" Padding="6,0" Margin="2" FontSize="12" ToolTip="Qualidade balanceada (65% JPEG, resolução nativa)"/>
+                                        <Button Tag="45" Content="45%" Click="BtnQualityOption_Click" Height="32" Padding="6,0" Margin="2" FontSize="12" ToolTip="Qualidade baixa (45% JPEG, escala 85%)"/>
+                                        <Button Tag="25" Content="25%" Click="BtnQualityOption_Click" Height="32" Padding="6,0" Margin="2" FontSize="12" ToolTip="Modo econômico (25% JPEG, escala 70%)"/>
+                                    </UniformGrid>
+
+                                    <Border Height="1" Background="{DynamicResource Theme.StrongBg}" Margin="2,0,2,10"/>
+
+                                    <TextBlock Text="TAXA DE QUADROS (FPS)" Style="{StaticResource FieldLabel}" Margin="2,0,0,8"/>
+                                    <UniformGrid x:Name="PnlFpsOptions" Columns="4" Margin="0,0,0,10">
+                                        <Button Tag="0" Content="Auto" Click="BtnFpsOption_Click" Height="32" Padding="4,0" Margin="2" FontSize="11.5"/>
+                                        <Button Tag="30" Content="30 fps" Click="BtnFpsOption_Click" Height="32" Padding="4,0" Margin="2" FontSize="11.5"/>
+                                        <Button Tag="45" Content="45 fps" Click="BtnFpsOption_Click" Height="32" Padding="4,0" Margin="2" FontSize="11.5"/>
+                                        <Button Tag="60" Content="60 fps" Click="BtnFpsOption_Click" Height="32" Padding="4,0" Margin="2" FontSize="11.5"/>
+                                    </UniformGrid>
+
+                                    <TextBlock x:Name="LblVideoSettingsHint"
+                                               Text="Auto ajusta qualidade automaticamente durante transferências. Selecione um valor fixo para manter a nitidez."
+                                               FontSize="11" Foreground="{DynamicResource Theme.TextMuted}" TextWrapping="Wrap" Margin="2,2,2,0"/>
+                                </StackPanel>
+                            </Border>
+                        </Popup>
+
+                        <!-- Alternar Áudio Remoto (Mutar / Desmutar) -->
+                        <Button x:Name="BtnToggleAudio" Click="BtnToggleAudio_Click" IsEnabled="False"
+                                Style="{StaticResource HeaderIconButton}" ToolTip="Som remoto ativo (Clique para mutar)">
+                            <Path x:Name="PathToggleAudio"
+                                  Data="M 11,5 L 6,9 H 2 V 15 H 6 L 11,19 Z M 15.5,8.5 A 5,5 0 0 1 15.5,15.5 M 18.5,5.5 A 9,9 0 0 1 18.5,18.5"
+                                  Stroke="#E2E8F0" StrokeThickness="1.7"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                  Width="15" Height="15" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Button>
+
                         <!-- Alternar Exibição do Cursor do Cliente (Mouse / Cursor Vetorial) -->
                         <Button x:Name="BtnToggleRemoteCursor" Click="BtnToggleRemoteCursor_Click"
                                 Style="{StaticResource HeaderIconButton}" ToolTip="Cursor do cliente visível (Clique para ocultar)">
@@ -732,7 +811,7 @@
                   ForceCursor="True" QueryCursor="ViewScreen_QueryCursor"
                   DragOver="ViewScreen_DragOver" DragLeave="ViewScreen_DragLeave" Drop="ViewScreen_Drop">
 
-                <Border x:Name="DisconnectedCard" Width="460" Padding="36,32" HorizontalAlignment="Center" VerticalAlignment="Center"
+                <Border x:Name="DisconnectedCard" Panel.ZIndex="20" Width="460" Padding="36,32" HorizontalAlignment="Center" VerticalAlignment="Center"
                         Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource Line}" BorderThickness="1"
                         CornerRadius="18" Visibility="Visible">
                     <Border.Effect>
@@ -758,7 +837,7 @@
                     </StackPanel>
                 </Border>
 
-                <Border x:Name="WaitingCard" Width="440" Padding="36,30" HorizontalAlignment="Center" VerticalAlignment="Center"
+                <Border x:Name="WaitingCard" Panel.ZIndex="20" Width="440" Padding="36,30" HorizontalAlignment="Center" VerticalAlignment="Center"
                         Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource Line}" BorderThickness="1"
                         CornerRadius="18" Visibility="Collapsed">
                     <Border.Effect>
@@ -939,7 +1018,7 @@
                 </Border>
 
                 <Image x:Name="ImgRemoteScreen" Stretch="Uniform" Focusable="True"
-                       RenderOptions.BitmapScalingMode="HighQuality"
+                       RenderOptions.BitmapScalingMode="Linear"
                        ForceCursor="True" QueryCursor="ImgRemoteScreen_QueryCursor"
                        SizeChanged="ImgRemoteScreen_SizeChanged"
                        MouseMove="ImgRemoteScreen_MouseMove"
@@ -1011,7 +1090,7 @@
                 </Border>
 
                 <!-- Card Flutuante de Progresso de Transferência (Drag & Drop na Tela Remota) -->
-                <Border x:Name="ScreenTransferToast" Visibility="Collapsed" IsHitTestVisible="False"
+                <Border x:Name="ScreenTransferToast" Visibility="Collapsed"
                         HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,24" Width="370"
                         Background="#F20F172A" BorderBrush="#4F46E5" BorderThickness="1.5" CornerRadius="14" Padding="16,14">
                     <Border.Effect>
@@ -1052,11 +1131,16 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock x:Name="LblToastBytes" Grid.Column="0" Text="0 KB de 0 KB"
                                        FontSize="11" Foreground="{DynamicResource Theme.TextSubtle}" VerticalAlignment="Center"/>
                             <TextBlock x:Name="LblToastPercent" Grid.Column="1" Text="0%"
                                        FontSize="11.5" FontWeight="Bold" Foreground="#818CF8" VerticalAlignment="Center"/>
+                            <Button x:Name="BtnCancelToastTransfer" Grid.Column="2" Content="Cancelar"
+                                    Click="BtnCancelTransfer_Click" Style="{StaticResource DangerButton}"
+                                    Height="24" Padding="10,0" FontSize="11" Margin="10,0,0,0"
+                                    Visibility="Collapsed" ToolTip="Cancelar transferência em andamento"/>
                         </Grid>
                     </StackPanel>
                 </Border>
@@ -1311,6 +1395,7 @@
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="240"/>
+                                    <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
 
                                 <!-- Contador de Itens -->
@@ -1322,6 +1407,12 @@
 
                                 <!-- Barra de Progresso -->
                                 <ProgressBar x:Name="TransferProgressBar" Grid.Column="3" Height="8" VerticalAlignment="Center" Maximum="100" Value="0"/>
+
+                                <!-- Cancelar Transferência -->
+                                <Button x:Name="BtnCancelTransfer" Grid.Column="4" Content="Cancelar"
+                                        Click="BtnCancelTransfer_Click" Style="{StaticResource DangerButton}"
+                                        Height="28" Padding="12,0" FontSize="11.5" Margin="12,0,0,0"
+                                        Visibility="Collapsed" ToolTip="Cancelar transferência em andamento"/>
                             </Grid>
                         </Border>
                     </Grid>
@@ -1343,6 +1434,83 @@
                     </StackPanel>
                 </Border>
             </Grid>
+
+                <!-- Overlay de Estado da Conexão (Reconectando / Queda / Finalizada pelo Usuário) -->
+                <Grid x:Name="ConnectionStatusOverlay" Visibility="Collapsed" Background="#B80F172A">
+                    <Border MaxWidth="460" MinWidth="380" Padding="32,28"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Background="{DynamicResource BgPanel}" BorderBrush="{DynamicResource Line}"
+                            BorderThickness="1" CornerRadius="18">
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="48" ShadowDepth="10" Opacity="0.35" Color="Black"/>
+                        </Border.Effect>
+                        <StackPanel>
+                            <Grid Width="64" Height="64" HorizontalAlignment="Center" Margin="0,0,0,18">
+                                <Ellipse x:Name="ConnOverlayPulse" Stroke="#F59E0B" StrokeThickness="2"
+                                         RenderTransformOrigin="0.5,0.5" Opacity="0" Visibility="Collapsed">
+                                    <Ellipse.RenderTransform>
+                                        <ScaleTransform x:Name="ConnOverlayPulseScale"/>
+                                    </Ellipse.RenderTransform>
+                                    <Ellipse.Triggers>
+                                        <EventTrigger RoutedEvent="Ellipse.Loaded">
+                                            <BeginStoryboard>
+                                                <Storyboard RepeatBehavior="Forever">
+                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.65" To="0" Duration="0:0:1.4"/>
+                                                    <DoubleAnimation Storyboard.TargetName="ConnOverlayPulseScale" Storyboard.TargetProperty="ScaleX" From="0.82" To="1.38" Duration="0:0:1.4"/>
+                                                    <DoubleAnimation Storyboard.TargetName="ConnOverlayPulseScale" Storyboard.TargetProperty="ScaleY" From="0.82" To="1.38" Duration="0:0:1.4"/>
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </EventTrigger>
+                                    </Ellipse.Triggers>
+                                </Ellipse>
+                                <Ellipse x:Name="ConnOverlayCircle" Width="54" Height="54" Fill="#F59E0B"/>
+                                <Path x:Name="ConnOverlayIconPath"
+                                      Data="M 21,12 A 9,9 0 1 1 18.36,5.64 L 21,3 V 9 H 15"
+                                      Stroke="White" StrokeThickness="2.2"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                      Width="24" Height="24" Stretch="Uniform"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <TextBlock x:Name="LblConnOverlayTitle"
+                                       Text="Tentando reconectar..."
+                                       FontSize="18.5" FontWeight="Bold"
+                                       Foreground="{DynamicResource Theme.TextPrimary}"
+                                       HorizontalAlignment="Center" TextAlignment="Center" Margin="0,0,0,8"/>
+
+                            <TextBlock x:Name="LblConnOverlayMessage"
+                                       Text="A conexão com o computador remoto oscilou. Tentando restabelecer a sessão..."
+                                       FontSize="12.5" LineHeight="19"
+                                       Foreground="{DynamicResource TextMuted}"
+                                       TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,14"/>
+
+                            <Border x:Name="ConnOverlayDetailBadge"
+                                    Background="{DynamicResource Theme.SurfaceBg}"
+                                    BorderBrush="{DynamicResource Theme.BorderSubtle}"
+                                    BorderThickness="1" CornerRadius="10" Padding="14,10" Margin="0,0,0,22">
+                                <TextBlock x:Name="LblConnOverlayDetail"
+                                           Text="60s restantes..."
+                                           FontSize="12" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource Theme.TextSecondary}"
+                                           TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center"/>
+                            </Border>
+
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                <Button x:Name="BtnConnOverlayRetry"
+                                        Content="Reconectar agora"
+                                        Style="{StaticResource PrimaryButton}"
+                                        Height="40" Padding="20,0" FontSize="13" FontWeight="Bold"
+                                        Margin="0,0,10,0" Visibility="Collapsed"
+                                        Click="BtnConnOverlayRetry_Click"/>
+                                <Button x:Name="BtnConnOverlayClose"
+                                        Content="Cancelar e fechar"
+                                        Style="{StaticResource OutlineButton}"
+                                        Height="40" Padding="20,0" FontSize="13" FontWeight="SemiBold"
+                                        Click="BtnConnOverlayClose_Click"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </Grid>
 
             </Grid>
 
@@ -1373,10 +1541,33 @@
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
                             <DataTemplate>
-                                <Border Background="{Binding BgColor}" CornerRadius="10" Padding="12,9" Margin="2,4">
+                                <Border CornerRadius="10" Padding="12,9" Margin="2,4" BorderThickness="1">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Background" Value="{DynamicResource Theme.SubtleBg}"/>
+                                            <Setter Property="BorderBrush" Value="{DynamicResource Theme.BorderSubtle}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsLocal}" Value="True">
+                                                    <Setter Property="Background" Value="{DynamicResource Theme.IndigoSoftBg}"/>
+                                                    <Setter Property="BorderBrush" Value="{DynamicResource Theme.IndigoSoftBorder}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
                                     <StackPanel>
                                         <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <TextBlock Text="{Binding Sender}" Foreground="{Binding SenderColor}" FontWeight="Bold" FontSize="11.5" Margin="0,0,10,0"/>
+                                            <TextBlock Text="{Binding Sender}" FontWeight="Bold" FontSize="11.5" Margin="0,0,10,0">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{DynamicResource Theme.SuccessText}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsLocal}" Value="True">
+                                                                <Setter Property="Foreground" Value="{DynamicResource Theme.IndigoText}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
                                             <TextBlock Text="{Binding Time}" Foreground="{DynamicResource Theme.TextMuted}" FontSize="10.5" VerticalAlignment="Center"/>
                                         </StackPanel>
                                         <TextBlock Text="{Binding Text}" Foreground="{DynamicResource Theme.TextPrimary}" FontSize="12.5" TextWrapping="Wrap"/>

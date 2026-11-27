@@ -12,6 +12,9 @@ internal sealed class AcessoRemotoChatForm : Form
 
     public static void ShowOrActivateChat()
     {
+        if (AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+            return;
+
         lock (InstanceLock)
         {
             if (_instance is not null && !_instance.IsDisposed)

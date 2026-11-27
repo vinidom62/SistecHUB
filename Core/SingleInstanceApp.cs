@@ -56,6 +56,9 @@ public static class SingleInstanceApp
 
             try
             {
+                if (SistecHubAppProcess.IsSystemHelperProcess(p))
+                    continue;
+
                 p.Refresh();
                 if (p.MainWindowHandle != IntPtr.Zero)
                 {

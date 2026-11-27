@@ -50,6 +50,15 @@ public sealed class AppUserSettings
 
     /// <summary>Preferência visual de modo noturno na tela inicial.</summary>
     public bool ModoNoturno { get; set; } = false;
+
+    /// <summary>Indica se os dados de contato do formulário de chamado devem ser lembrados.</summary>
+    public bool SalvarContatoChamado { get; set; } = false;
+
+    /// <summary>WhatsApp salvo para preenchimento automático na abertura de chamado.</summary>
+    public string ChamadoContatoWhatsapp { get; set; } = "";
+
+    /// <summary>Nome de contato salvo para preenchimento automático na abertura de chamado.</summary>
+    public string ChamadoContatoNome { get; set; } = "";
 }
 
 /// <summary>Conteúdo público persistido em <c>settings.json</c> (sem credenciais).</summary>
@@ -80,6 +89,12 @@ sealed class PersistedAppSettings
     public bool RemotoBloqueado { get; set; } = false;
 
     public bool ModoNoturno { get; set; } = false;
+
+    public bool SalvarContatoChamado { get; set; } = false;
+
+    public string ChamadoContatoWhatsapp { get; set; } = "";
+
+    public string ChamadoContatoNome { get; set; } = "";
 }
 
 /// <summary>Carrega e grava <see cref="AppUserSettings"/>.</summary>
@@ -268,7 +283,10 @@ public static class AppSettingsStore
             normalized.RemotoUnattendedPassword,
             normalized.RemotoHostToken,
             normalized.RemotoBloqueado,
-            normalized.ModoNoturno);
+            normalized.ModoNoturno,
+            normalized.SalvarContatoChamado,
+            normalized.ChamadoContatoWhatsapp,
+            normalized.ChamadoContatoNome);
     }
 
     static void WritePublicSettingsFile(
@@ -284,7 +302,10 @@ public static class AppSettingsStore
         string remotoUnattendedPassword = "",
         string remotoHostToken = "",
         bool remotoBloqueado = false,
-        bool modoNoturno = false)
+        bool modoNoturno = false,
+        bool salvarContatoChamado = false,
+        string chamadoContatoWhatsapp = "",
+        string chamadoContatoNome = "")
     {
         var json = JsonSerializer.Serialize(
             new PersistedAppSettings
@@ -304,6 +325,9 @@ public static class AppSettingsStore
                 RemotoHostToken = remotoHostToken ?? "",
                 RemotoBloqueado = remotoBloqueado,
                 ModoNoturno = modoNoturno,
+                SalvarContatoChamado = salvarContatoChamado,
+                ChamadoContatoWhatsapp = chamadoContatoWhatsapp ?? "",
+                ChamadoContatoNome = chamadoContatoNome ?? "",
             },
             JsonOptions);
         File.WriteAllText(SettingsFilePath, json);
@@ -337,6 +361,9 @@ public static class AppSettingsStore
                 settings.RemotoHostToken = parsed.RemotoHostToken ?? "";
                 settings.RemotoBloqueado = parsed.RemotoBloqueado;
                 settings.ModoNoturno = parsed.ModoNoturno;
+                settings.SalvarContatoChamado = parsed.SalvarContatoChamado;
+                settings.ChamadoContatoWhatsapp = parsed.ChamadoContatoWhatsapp ?? "";
+                settings.ChamadoContatoNome = parsed.ChamadoContatoNome ?? "";
             }
 
             var legacySecrets = TryReadLegacySecrets(json);
@@ -376,7 +403,10 @@ public static class AppSettingsStore
                 settings.RemotoUnattendedPassword,
                 settings.RemotoHostToken,
                 settings.RemotoBloqueado,
-                settings.ModoNoturno);
+                settings.ModoNoturno,
+                settings.SalvarContatoChamado,
+                settings.ChamadoContatoWhatsapp,
+                settings.ChamadoContatoNome);
 
         return settings;
     }

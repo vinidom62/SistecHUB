@@ -1,6 +1,8 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -77,6 +79,10 @@ internal static class AcessoRemotoAgentService
     static List<AcessoRemotoMonitorInfo> _monitors = new();
     static List<AcessoRemotoClipboardFileItem> _hostAdvertisedFiles = new();
     static readonly ConcurrentDictionary<string, RemoteClipboardPullStream> ActiveClipboardPullStreams = new();
+    static readonly ConcurrentDictionary<string, CancellationTokenSource> ActiveOutgoingTransferCts = new(StringComparer.Ordinal);
+    static readonly ConcurrentDictionary<string, CancellationTokenSource> ActiveIncomingUploadCts = new(StringComparer.Ordinal);
+    static readonly ConcurrentDictionary<string, string> ActiveIncomingUploadPaths = new(StringComparer.Ordinal);
+    static readonly ConcurrentDictionary<string, long> CancelledTransferIds = new(StringComparer.Ordinal);
     static Thread? _clipboardMonitorThread;
     static ApplicationContext? _clipboardAppContext;
 
@@ -88,6 +94,37 @@ internal static class AcessoRemotoAgentService
     private static RemoteCursorState? _lastSentCursorState;
     private static AcessoRemotoScreenCapturer? _currentCapturer;
     private static long _lastFileActivityTick;
+    private static long _lastGlpiSyncSuccessTick;
+    private static volatile bool _viewerSupportsTiles;
+    private static volatile bool _viewerSupportsBinaryFiles;
+    private static volatile bool _viewerSupportsFileFlowControl;
+    private static volatile bool _viewerSupportsAudio;
+    private static volatile bool _audioEnabledByViewer = true;
+    private static volatile bool _hostAudioAvailable = true;
+    private static volatile string? _hostAudioUnavailableReason;
+    private static volatile bool _videoQualityAuto = true;
+    private static volatile int _videoQualityManual = 70;
+    private static volatile int _videoFpsOverride;
+    private static volatile float _videoScaleFactorManual = 1.0f;
+    private static int _forceNextKeyFrame;
+    private static readonly AcessoRemotoTransferFlowController TransferFlowController = new();
+
+    [DllImport("winmm.dll")]
+    static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    static extern uint timeEndPeriod(uint uPeriod);
+
+    public static bool IsRunning
+    {
+        get
+        {
+            lock (SyncRoot)
+            {
+                return _workerTask is { IsCompleted: false };
+            }
+        }
+    }
 
     static AcessoRemotoAgentService()
     {
@@ -228,6 +265,11 @@ internal static class AcessoRemotoAgentService
             return;
         }
 
+        if (!AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+        {
+            RemotoSasCoordinator.SetUserAgentActiveSignal(true);
+        }
+
         lock (SyncRoot)
         {
             if (_workerTask is { IsCompleted: false })
@@ -249,6 +291,15 @@ internal static class AcessoRemotoAgentService
             _workerTask = Task.Run(() => RunAgentLoopAsync(token), token);
             _ = Task.Run(SyncWithGlpiAsync);
         }
+    }
+
+    static Task SyncWithGlpiIfDueAsync()
+    {
+        var lastTick = Volatile.Read(ref _lastGlpiSyncSuccessTick);
+        if (lastTick > 0 && Environment.TickCount64 - lastTick < 60_000)
+            return Task.CompletedTask;
+
+        return SyncWithGlpiAsync();
     }
 
     public static async Task SyncWithGlpiAsync()
@@ -279,6 +330,7 @@ internal static class AcessoRemotoAgentService
                 var glpiInfo = await SistecHub.Modulos.GLPI.GlpiApiClient.GetMachineRemoteAccessAsync(settings, mid).ConfigureAwait(false);
                 if (glpiInfo is not null)
                 {
+                    Volatile.Write(ref _lastGlpiSyncSuccessTick, Environment.TickCount64);
                     var changed = false;
                     if (!string.IsNullOrWhiteSpace(glpiInfo.RemotoId) && glpiInfo.RemotoId != settings.RemotoId)
                     {
@@ -358,16 +410,48 @@ internal static class AcessoRemotoAgentService
         }
     }
 
-    public static void Stop()
+    public static void Stop() => StopInternal(out _, out _, out _);
+
+    public static void StopAndWait(TimeSpan timeout)
     {
-        SafeWebSocketConnection? conn;
-        SafeWebSocketConnection? fileConn;
+        StopInternal(out var conn, out var fileConn, out var worker);
+        try
+        {
+            var tasks = new List<Task>(3);
+            if (fileConn is not null)
+                tasks.Add(fileConn.CloseQuietlyAsync());
+            if (conn is not null)
+                tasks.Add(conn.CloseQuietlyAsync());
+            if (worker is not null)
+                tasks.Add(worker);
+
+            if (tasks.Count > 0)
+                Task.WaitAll(tasks.ToArray(), timeout);
+        }
+        catch
+        {
+            // Ignora falhas ou timeouts no encerramento.
+        }
+    }
+
+    static void StopInternal(
+        out SafeWebSocketConnection? conn,
+        out SafeWebSocketConnection? fileConn,
+        out Task? worker)
+    {
+        if (!AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+        {
+            RemotoSasCoordinator.SetUserAgentActiveSignal(false);
+        }
+        RemotoSasCoordinator.SetRemoteSessionActiveSignal(false);
+
         CancellationTokenSource? cts;
         CancellationTokenSource? cycleCts;
         lock (SyncRoot)
         {
             conn = _activeConnection;
             fileConn = _activeFileConnection;
+            worker = _workerTask;
             cts = _serviceCts;
             cycleCts = _connectionCycleCts;
             _serviceCts = null;
@@ -389,7 +473,10 @@ internal static class AcessoRemotoAgentService
         AcessoRemotoPromptForm.CloseIfOpen();
         AcessoRemotoChatForm.CloseIfOpen();
         AcessoRemotoInputHandler.BlockUserInput(false);
-        AcessoRemotoFileSystem.CloseAllActiveUploads();
+        ResetSessionTransferAndVideoState();
+        _viewerSupportsFileFlowControl = false;
+        _viewerSupportsAudio = false;
+        TransferFlowController.Reset();
 
         if (fileConn is not null)
         {
@@ -474,6 +561,11 @@ internal static class AcessoRemotoAgentService
 
     public static void DisconnectActiveSession()
     {
+        if (!AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+        {
+            AcessoRemotoSystemHelper.TryDisconnectHelperSession();
+        }
+
         SafeWebSocketConnection? conn;
         lock (SyncRoot)
         {
@@ -483,6 +575,7 @@ internal static class AcessoRemotoAgentService
             _sessionStartTime = null;
         }
 
+        RemotoSasCoordinator.SetRemoteSessionActiveSignal(false);
         AcessoRemotoPromptForm.CloseIfOpen();
         AcessoRemotoInputHandler.BlockUserInput(false);
         AppendSystemChat("Sessão encerrada pelo utilizador local.");
@@ -630,6 +723,11 @@ internal static class AcessoRemotoAgentService
                 _isInputBlocked = inputBlocked.Value;
         }
 
+        if (sessionActive.HasValue)
+        {
+            RemotoSasCoordinator.SetRemoteSessionActiveSignal(sessionActive.Value);
+        }
+
         RaiseStateChanged();
     }
 
@@ -647,7 +745,7 @@ internal static class AcessoRemotoAgentService
         }
     }
 
-    static void RaiseSessionStarted()
+    static void RaiseSessionStarted(bool startPriorityMonitor = true)
     {
         lock (SyncRoot)
         {
@@ -656,7 +754,10 @@ internal static class AcessoRemotoAgentService
             _sessionStartedNotified = true;
         }
 
-        AcessoRemotoClientPriorityMonitor.Start();
+        if (startPriorityMonitor)
+        {
+            AcessoRemotoClientPriorityMonitor.Start();
+        }
 
         try
         {
@@ -723,6 +824,9 @@ internal static class AcessoRemotoAgentService
 
     static void EnsureClipboardListenerStarted()
     {
+        if (AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+            return;
+
         lock (SyncRoot)
         {
             if (_clipboardMonitorThread is { IsAlive: true })
@@ -839,6 +943,265 @@ internal static class AcessoRemotoAgentService
         return false;
     }
 
+    static bool IsFileChannelOpen()
+    {
+        lock (SyncRoot)
+        {
+            return _activeFileConnection is { IsOpen: true };
+        }
+    }
+
+    static async Task<bool> WriteFileOrFallbackBinaryAsync(
+        SafeWebSocketConnection? fallbackMainConn,
+        ReadOnlyMemory<byte> packet,
+        CancellationToken ct)
+    {
+        SafeWebSocketConnection? fileConn;
+        SafeWebSocketConnection? mainConn;
+        lock (SyncRoot)
+        {
+            fileConn = _activeFileConnection;
+            mainConn = fallbackMainConn ?? _activeConnection;
+        }
+
+        if (fileConn is { IsOpen: true })
+        {
+            try
+            {
+                await fileConn.WriteBinaryAsync(packet, ct).ConfigureAwait(false);
+                return true;
+            }
+            catch
+            {
+                // Fallback transparente para o canal principal se o canal secundário oscilar
+            }
+        }
+
+        if (mainConn is { IsOpen: true })
+        {
+            await mainConn.WriteLowPriorityBinaryAsync(packet, ct).ConfigureAwait(false);
+        }
+        return false;
+    }
+
+    static async Task WriteFileAckAsync(
+        SafeWebSocketConnection? fallbackMainConn,
+        byte[] ackPacket,
+        CancellationToken ct)
+    {
+        SafeWebSocketConnection? fileConn;
+        SafeWebSocketConnection? mainConn;
+        lock (SyncRoot)
+        {
+            fileConn = _activeFileConnection;
+            mainConn = fallbackMainConn ?? _activeConnection;
+        }
+
+        if (fileConn is { IsOpen: true })
+        {
+            try
+            {
+                await fileConn.WriteBinaryAsync(ackPacket, ct).ConfigureAwait(false);
+                return;
+            }
+            catch
+            {
+                // Fallback transparente para o canal principal
+            }
+        }
+
+        if (mainConn is { IsOpen: true })
+        {
+            try
+            {
+                await mainConn.WriteBinaryAsync(ackPacket, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    static void HandleIncomingFileAck(ReadOnlySpan<byte> packet)
+    {
+        if (AcessoRemotoProtocol.TryParseBinaryFileAckPacket(
+                packet,
+                out _,
+                out bool userInputActive,
+                out long ackedOffset,
+                out int rttMs,
+                out int baselineRttMs,
+                out string transferId))
+        {
+            TransferFlowController.OnAckReceived(transferId, ackedOffset, rttMs, baselineRttMs, userInputActive);
+        }
+    }
+
+    static void SendFileAckIfSupported(
+        SafeWebSocketConnection fallbackMainConn,
+        byte subType,
+        long ackedOffset,
+        string? transferId,
+        CancellationToken ct)
+    {
+        if (!_viewerSupportsFileFlowControl || string.IsNullOrEmpty(transferId))
+            return;
+
+        var ackPkt = AcessoRemotoProtocol.BuildBinaryFileAckPacket(
+            subType,
+            userInputActive: false,
+            ackedOffset: ackedOffset,
+            rttMs: 0,
+            baselineRttMs: 0,
+            transferId: transferId);
+        _ = WriteFileAckAsync(fallbackMainConn, ackPkt, ct);
+    }
+
+    static bool IsTransferCancelled(string? transferId) =>
+        !string.IsNullOrEmpty(transferId) && CancelledTransferIds.ContainsKey(transferId);
+
+    static void MarkTransferCancelled(string? transferId)
+    {
+        if (string.IsNullOrEmpty(transferId))
+            return;
+
+        long now = Environment.TickCount64;
+        if (CancelledTransferIds.Count > 512)
+        {
+            foreach (var kv in CancelledTransferIds)
+            {
+                if (now - kv.Value > 60_000)
+                    CancelledTransferIds.TryRemove(kv.Key, out _);
+            }
+        }
+
+        CancelledTransferIds[transferId] = now;
+    }
+
+    static void HandleIncomingTransferCancel(string? transferId, string? remotePath)
+    {
+        MarkTransferCancelled(transferId);
+
+        if (!string.IsNullOrEmpty(transferId))
+        {
+            TransferFlowController.CancelTransfer(transferId);
+
+            if (ActiveOutgoingTransferCts.TryRemove(transferId, out var outgoingCts))
+            {
+                try { outgoingCts.Cancel(); } catch { }
+            }
+
+            if (ActiveIncomingUploadCts.TryRemove(transferId, out var incomingUploadCts))
+            {
+                try { incomingUploadCts.Cancel(); } catch { }
+            }
+
+            if (ActiveClipboardPullStreams.TryRemove(transferId, out var pullStream))
+            {
+                pullStream.Cancel("Transferência cancelada pelo técnico.", suppressCancelCallback: true);
+                pullStream.Dispose();
+            }
+
+            string? trackedUploadPathToAbort = null;
+            if (ActiveIncomingUploadPaths.TryRemove(transferId, out var trackedUploadPath))
+            {
+                trackedUploadPathToAbort = trackedUploadPath;
+            }
+
+            if (!string.IsNullOrEmpty(trackedUploadPathToAbort) || !string.IsNullOrEmpty(remotePath))
+            {
+                var trackedCopy = trackedUploadPathToAbort;
+                var remoteCopy = remotePath;
+                _ = Task.Run(() =>
+                {
+                    if (!string.IsNullOrEmpty(trackedCopy))
+                    {
+                        AcessoRemotoFileSystem.AbortActiveUpload(trackedCopy);
+                        if (Path.GetFileName(trackedCopy).StartsWith("sistec_extract_", StringComparison.OrdinalIgnoreCase))
+                            AcessoRemotoFileSystem.TryDeleteFileQuietly(trackedCopy);
+                    }
+                    if (!string.IsNullOrEmpty(remoteCopy))
+                    {
+                        AcessoRemotoFileSystem.AbortActiveUpload(remoteCopy);
+                    }
+                });
+            }
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(remotePath))
+        {
+            var remoteCopy = remotePath;
+            _ = Task.Run(() => AcessoRemotoFileSystem.AbortActiveUpload(remoteCopy));
+        }
+    }
+
+    static async Task SendTransferCancelToViewerAsync(SafeWebSocketConnection mainConn, string transferId)
+    {
+        if (string.IsNullOrEmpty(transferId) || !mainConn.IsOpen)
+            return;
+
+        try
+        {
+            await mainConn.WriteJsonAsync(new AcessoRemotoMessage
+            {
+                Type = AcessoRemotoProtocol.TypeFsTransferCancel,
+                TransferId = transferId
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+    }
+
+    static void ResetSessionTransferAndVideoState()
+    {
+        _videoQualityAuto = true;
+        _videoQualityManual = _quality;
+        _videoFpsOverride = 0;
+        _videoScaleFactorManual = 1.0f;
+        _audioEnabledByViewer = true;
+        _hostAudioAvailable = true;
+        _hostAudioUnavailableReason = null;
+        Interlocked.Exchange(ref _forceNextKeyFrame, 0);
+
+        foreach (var kv in ActiveOutgoingTransferCts)
+        {
+            if (ActiveOutgoingTransferCts.TryRemove(kv.Key, out var cts))
+            {
+                try { cts.Cancel(); } catch { }
+            }
+        }
+
+        foreach (var kv in ActiveIncomingUploadCts)
+        {
+            if (ActiveIncomingUploadCts.TryRemove(kv.Key, out var cts))
+            {
+                try { cts.Cancel(); } catch { }
+            }
+        }
+
+        ActiveIncomingUploadPaths.Clear();
+        CancelledTransferIds.Clear();
+        AcessoRemotoFileSystem.CloseAllActiveUploads(deletePartialFiles: true);
+
+        foreach (var kv in ActiveClipboardPullStreams)
+        {
+            if (ActiveClipboardPullStreams.TryRemove(kv.Key, out var ps))
+            {
+                ps.Cancel("Sessão remota encerrada durante a transferência.", suppressCancelCallback: true);
+                ps.Dispose();
+            }
+        }
+    }
+
+    static int ComputeReconnectDelayMs(int attempt)
+    {
+        int exp = Math.Min(attempt, 5);
+        int baseMs = Math.Min(30_000, 1000 << exp);
+        return baseMs + Random.Shared.Next(0, 1000);
+    }
+
     static async Task RunAgentLoopAsync(CancellationToken serviceToken)
     {
         using var capturer = new AcessoRemotoScreenCapturer(0, _quality);
@@ -848,6 +1211,9 @@ internal static class AcessoRemotoAgentService
             _monitors = capturer.RefreshMonitors();
         }
         RaiseStateChanged();
+
+        bool mirroringHelperSession = false;
+        int reconnectAttempt = 0;
 
         while (!serviceToken.IsCancellationRequested)
         {
@@ -889,6 +1255,74 @@ internal static class AcessoRemotoAgentService
                 _connectionCycleCts = cycleCts;
             }
             var cycleToken = cycleCts.Token;
+
+            // Se estivermos no aplicativo da sessão do utilizador, solicita ao processo auxiliar (--remoto-system-helper)
+            // que ceda a conexão em espera para evitar conflito de ID no servidor relay.
+            // Se o helper já estiver com uma sessão ativa em andamento (ex.: técnico conectou no ecrã de login
+            // do Windows e acabou de iniciar a sessão do utilizador), mantemos a sessão do helper intacta.
+            if (!AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+            {
+                bool pipeResponded = AcessoRemotoSystemHelper.TryYieldOrQueryHelperAgent(
+                    out bool helperHasActiveSession,
+                    out string? helperAssignedId,
+                    out string? helperTechName);
+
+                if (pipeResponded && helperHasActiveSession)
+                {
+                    bool firstMirrorCycle = !mirroringHelperSession;
+                    mirroringHelperSession = true;
+                    lock (SyncRoot)
+                    {
+                        if (!string.IsNullOrWhiteSpace(helperAssignedId))
+                            _assignedId = helperAssignedId;
+                        _connectedTechnicianName = !string.IsNullOrWhiteSpace(helperTechName)
+                            ? helperTechName
+                            : "Técnico de Suporte";
+                        _sessionStartTime ??= DateTimeOffset.Now;
+                    }
+
+                    if (firstMirrorCycle)
+                    {
+                        UpdateState(
+                            AcessoRemotoConnectionPhase.SessionActive,
+                            "Técnico conectado! Compartilhando tela e controle ativo.",
+                            lastError: null,
+                            sessionActive: true,
+                            inputBlocked: false);
+                        RaiseSessionStarted(startPriorityMonitor: false);
+                    }
+                    else
+                    {
+                        RemotoSasCoordinator.SetRemoteSessionActiveSignal(true);
+                    }
+
+                    if (await DelayOrCancelAsync(2000, cycleToken).ConfigureAwait(false))
+                        continue;
+                    continue;
+                }
+
+                // Se a conexão com o pipe do SystemHelper falhou (ex: timeout de 40ms porque o helper estava
+                // ocupado capturando ecrã), aguarda o StandbyAgentCoordinatorLoop do helper observar o sinal
+                // UserAgentActive e encerrar a conexão de standby antes de registarmos o mesmo ID no relay.
+                if (!pipeResponded)
+                {
+                    await DelayOrCancelAsync(1200, cycleToken).ConfigureAwait(false);
+                    if (cycleToken.IsCancellationRequested)
+                        continue;
+                }
+
+                if (mirroringHelperSession)
+                {
+                    mirroringHelperSession = false;
+                    UpdateState(
+                        AcessoRemotoConnectionPhase.Connecting,
+                        "Conectando ao servidor relay...",
+                        lastError: null,
+                        sessionActive: false,
+                        inputBlocked: false);
+                    RaiseSessionEnded();
+                }
+            }
 
             UpdateState(
                 AcessoRemotoConnectionPhase.Connecting,
@@ -933,7 +1367,8 @@ internal static class AcessoRemotoAgentService
             }
             catch (Exception ex)
             {
-                AppDebugLog.Warn("AcessoRemoto", $"Não foi possível conectar ao relay ({ex.Message}). Tentando novamente em 3s...");
+                int retryMs = ComputeReconnectDelayMs(reconnectAttempt++);
+                AppDebugLog.Warn("AcessoRemoto", $"Não foi possível conectar ao relay ({ex.Message}). Tentando novamente em {retryMs}ms...");
                 UpdateState(
                     AcessoRemotoConnectionPhase.Reconnecting,
                     "Não foi possível conectar ao servidor. A tentar novamente...",
@@ -941,7 +1376,7 @@ internal static class AcessoRemotoAgentService
                     sessionActive: false,
                     inputBlocked: false);
 
-                if (await DelayOrCancelAsync(3000, cycleToken).ConfigureAwait(false))
+                if (await DelayOrCancelAsync(retryMs, cycleToken).ConfigureAwait(false))
                     continue;
                 continue;
             }
@@ -996,6 +1431,7 @@ internal static class AcessoRemotoAgentService
                     _monitors = capturer.RefreshMonitors();
                 }
 
+                reconnectAttempt = 0;
                 AppDebugLog.Info("AcessoRemoto", $"Host registado no relay ({serverUrl}) com ID: {_assignedId}");
                 UpdateState(
                     AcessoRemotoConnectionPhase.ConnectedWaiting,
@@ -1003,6 +1439,9 @@ internal static class AcessoRemotoAgentService
                     lastError: null,
                     sessionActive: false,
                     inputBlocked: false);
+
+                // Garante sincronização com o GLPI após a rede estar comprovadamente operacional (ex.: arranque a frio).
+                _ = Task.Run(SyncWithGlpiIfDueAsync);
 
                 await HandleActiveAgentAsync(safeConn, capturer, _fps, cycleToken).ConfigureAwait(false);
             }
@@ -1034,13 +1473,14 @@ internal static class AcessoRemotoAgentService
             if (serviceToken.IsCancellationRequested)
                 break;
 
+            int disconnectRetryMs = ComputeReconnectDelayMs(reconnectAttempt++);
             UpdateState(
                 AcessoRemotoConnectionPhase.Reconnecting,
-                "Conexão perdida. Reconectando em 2 segundos...",
+                $"Conexão perdida. Reconectando em {Math.Max(1, disconnectRetryMs / 1000)} segundos...",
                 sessionActive: false,
                 inputBlocked: false);
 
-            await DelayOrCancelAsync(2000, cycleToken).ConfigureAwait(false);
+            await DelayOrCancelAsync(disconnectRetryMs, cycleToken).ConfigureAwait(false);
         }
 
         AcessoRemotoInputHandler.BlockUserInput(false);
@@ -1055,6 +1495,258 @@ internal static class AcessoRemotoAgentService
         CancellationTokenSource? streamCts = null;
         Task? streamTask = null;
         var streamLock = new object();
+        using var captureWakeSignal = new SemaphoreSlim(0, 1);
+
+        CancellationTokenSource? audioCts = null;
+        Task? audioSendTask = null;
+        AcessoRemotoAudioCapturer? audioCapturer = null;
+        SemaphoreSlim? audioSendSignal = null;
+        Queue<(byte[] Buffer, int Length)>? audioSendQueue = null;
+        object? audioQueueLock = null;
+        var audioLock = new object();
+        const int maxQueuedAudioPackets = 8;
+
+        static void DrainAudioQueue(object queueLock, Queue<(byte[] Buffer, int Length)> queue)
+        {
+            lock (queueLock)
+            {
+                while (queue.Count > 0)
+                {
+                    var (queuedBuf, _) = queue.Dequeue();
+                    ArrayPool<byte>.Shared.Return(queuedBuf);
+                }
+            }
+        }
+
+        async Task SendAudioSettingsStatusAsync(bool enabled, bool available, string? reason)
+        {
+            if (!safeConn.IsOpen)
+                return;
+
+            try
+            {
+                await safeConn.WriteJsonAsync(new AcessoRemotoMessage
+                {
+                    Type = AcessoRemotoProtocol.TypeAudioSettingsStatus,
+                    AudioEnabled = enabled,
+                    AudioAvailable = available,
+                    Message = string.IsNullOrWhiteSpace(reason) ? null : reason
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignora falhas de envio de status de áudio durante encerramento/desconexão
+            }
+        }
+
+        void StartAudioStreaming()
+        {
+            if (!_viewerSupportsAudio || !_audioEnabledByViewer || !safeConn.IsOpen)
+                return;
+
+            bool isActive;
+            lock (SyncRoot)
+            {
+                isActive = _isSessionActive;
+            }
+            if (!isActive)
+                return;
+
+            lock (audioLock)
+            {
+                if (audioCts is not null)
+                    return;
+
+                var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var token = runCts.Token;
+                var runQueueLock = new object();
+                var runQueue = new Queue<(byte[] Buffer, int Length)>(maxQueuedAudioPackets);
+                var runSignal = new SemaphoreSlim(0, 1);
+
+                var runCapturer = new AcessoRemotoAudioCapturer(
+                    onRentedPacketReady: (rentedBuf, pktLen) =>
+                    {
+                        if (token.IsCancellationRequested || !_audioEnabledByViewer || !safeConn.IsOpen)
+                        {
+                            ArrayPool<byte>.Shared.Return(rentedBuf);
+                            return;
+                        }
+
+                        lock (runQueueLock)
+                        {
+                            while (runQueue.Count >= maxQueuedAudioPackets)
+                            {
+                                var (droppedBuf, _) = runQueue.Dequeue();
+                                ArrayPool<byte>.Shared.Return(droppedBuf);
+                            }
+                            runQueue.Enqueue((rentedBuf, pktLen));
+                        }
+
+                        try
+                        {
+                            if (runSignal.CurrentCount == 0)
+                                runSignal.Release();
+                        }
+                        catch
+                        {
+                            // Ignora SemaphoreFullException / ObjectDisposedException em encerramento
+                        }
+                    },
+                    onAvailabilityChanged: (available, reason) =>
+                    {
+                        if (token.IsCancellationRequested)
+                            return;
+
+                        _hostAudioAvailable = available;
+                        _hostAudioUnavailableReason = reason;
+                        if (_viewerSupportsAudio && safeConn.IsOpen)
+                        {
+                            _ = SendAudioSettingsStatusAsync(_audioEnabledByViewer, available, reason);
+                        }
+                    },
+                    externalToken: token);
+
+                var runSendTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (!token.IsCancellationRequested && safeConn.IsOpen)
+                        {
+                            await runSignal.WaitAsync(250, token).ConfigureAwait(false);
+
+                            while (!token.IsCancellationRequested && safeConn.IsOpen)
+                            {
+                                (byte[] Buffer, int Length) item;
+                                lock (runQueueLock)
+                                {
+                                    if (runQueue.Count == 0)
+                                        break;
+                                    item = runQueue.Dequeue();
+                                }
+
+                                try
+                                {
+                                    await safeConn.WriteBinaryAsync(item.Buffer.AsMemory(0, item.Length), token).ConfigureAwait(false);
+                                }
+                                finally
+                                {
+                                    ArrayPool<byte>.Shared.Return(item.Buffer);
+                                }
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Transmissão de áudio encerrada normalmente
+                    }
+                    catch (Exception ex)
+                    {
+                        AppDebugLog.Debug("AcessoRemoto", $"Transmissão de áudio encerrada por erro de envio: {ex.Message}");
+                    }
+                    finally
+                    {
+                        DrainAudioQueue(runQueueLock, runQueue);
+                    }
+                }, token);
+
+                audioCts = runCts;
+                audioCapturer = runCapturer;
+                audioSendTask = runSendTask;
+                audioSendSignal = runSignal;
+                audioSendQueue = runQueue;
+                audioQueueLock = runQueueLock;
+            }
+        }
+
+        void StopAudioStreaming()
+        {
+            CancellationTokenSource? toCancel;
+            AcessoRemotoAudioCapturer? toDispose;
+            Task? toAwaitTask;
+            SemaphoreSlim? toDisposeSignal;
+            Queue<(byte[] Buffer, int Length)>? toDrainQueue;
+            object? toDrainLock;
+            lock (audioLock)
+            {
+                toCancel = audioCts;
+                toDispose = audioCapturer;
+                toAwaitTask = audioSendTask;
+                toDisposeSignal = audioSendSignal;
+                toDrainQueue = audioSendQueue;
+                toDrainLock = audioQueueLock;
+                audioCts = null;
+                audioCapturer = null;
+                audioSendTask = null;
+                audioSendSignal = null;
+                audioSendQueue = null;
+                audioQueueLock = null;
+            }
+
+            if (toCancel is not null)
+            {
+                try { toCancel.Cancel(); } catch { }
+            }
+
+            if (toDrainLock is not null && toDrainQueue is not null)
+            {
+                DrainAudioQueue(toDrainLock, toDrainQueue);
+            }
+
+            if (toDispose is not null || toAwaitTask is not null || toCancel is not null || toDisposeSignal is not null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    if (toDispose is not null)
+                    {
+                        try { toDispose.Dispose(); } catch { }
+                    }
+
+                    bool taskFinished = true;
+                    if (toAwaitTask is not null)
+                    {
+                        try
+                        {
+                            var completed = await Task.WhenAny(toAwaitTask, Task.Delay(2000)).ConfigureAwait(false);
+                            taskFinished = ReferenceEquals(completed, toAwaitTask);
+                        }
+                        catch
+                        {
+                            taskFinished = true;
+                        }
+                    }
+
+                    if (toDrainLock is not null && toDrainQueue is not null)
+                    {
+                        DrainAudioQueue(toDrainLock, toDrainQueue);
+                    }
+
+                    if (taskFinished)
+                    {
+                        if (toCancel is not null)
+                        {
+                            try { toCancel.Dispose(); } catch { }
+                        }
+                        if (toDisposeSignal is not null)
+                        {
+                            try { toDisposeSignal.Dispose(); } catch { }
+                        }
+                    }
+                });
+            }
+        }
+
+        void SignalCaptureWake()
+        {
+            try
+            {
+                if (captureWakeSignal.CurrentCount == 0)
+                    captureWakeSignal.Release();
+            }
+            catch
+            {
+                // Ignora SemaphoreFullException / ObjectDisposedException em encerramento
+            }
+        }
 
         void StartStreaming()
         {
@@ -1064,83 +1756,180 @@ internal static class AcessoRemotoAgentService
                 if (streamCts is not null)
                     return;
 
+                capturer.ResetFrameDiffCache();
                 streamCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 var token = streamCts.Token;
 
                 streamTask = Task.Run(async () =>
                 {
-                    int intervalMs = Math.Max(16, 1000 / Math.Clamp(fps, 10, 60));
                     double lastSendMs = 0;
+                    bool firstFrameSent = false;
+                    bool highResTimerActive = false;
 
                     AppDebugLog.Info("AcessoRemoto", $"Transmissão de vídeo iniciada ({fps} FPS)");
                     try
                     {
                         while (!token.IsCancellationRequested && safeConn.IsOpen)
                         {
-                            long frameStartTick = Stopwatch.GetTimestamp();
-                            bool fileTransferActive = (Environment.TickCount64 - Volatile.Read(ref _lastFileActivityTick)) < 600;
-                            int effectiveQuality = (fileTransferActive || lastSendMs > 25)
-                                ? Math.Min(_quality, 52)
-                                : _quality;
-                            capturer.SetQuality(effectiveQuality);
+                            int targetFps = _videoFpsOverride > 0
+                                ? Math.Clamp(_videoFpsOverride, 10, 60)
+                                : Math.Clamp(fps, 10, 60);
+                            double intervalMs = 1000.0 / targetFps;
 
-                            byte[]? frameData;
-                            byte[]? helperCursorPacket = null;
-                            if (!AcessoRemotoSystemHelper.TryCaptureFrameViaHelper(
-                                    capturer.SelectedMonitor,
-                                    effectiveQuality,
-                                    out _,
-                                    out _,
-                                    out _,
-                                    out _,
-                                    out frameData,
-                                    out helperCursorPacket))
+                            if (OperatingSystem.IsWindows())
                             {
-                                frameData = capturer.CaptureFrame(out _, out _);
+                                if (targetFps > 30 && !highResTimerActive)
+                                {
+                                    try { timeBeginPeriod(1); highResTimerActive = true; } catch { }
+                                }
+                                else if (targetFps <= 30 && highResTimerActive)
+                                {
+                                    try { timeEndPeriod(1); } catch { }
+                                    highResTimerActive = false;
+                                }
                             }
 
-                            if (frameData is not null && frameData.Length > 0)
+                            long frameStartTick = Stopwatch.GetTimestamp();
+                            int effectiveQuality;
+                            float scaleFactor;
+                            if (_videoQualityAuto)
                             {
-                                long sendStartTick = Stopwatch.GetTimestamp();
-                                await safeConn.WriteBinaryAsync(frameData, token).ConfigureAwait(false);
-                                lastSendMs = Stopwatch.GetElapsedTime(sendStartTick).TotalMilliseconds;
+                                bool fileTransferActive = (Environment.TickCount64 - Volatile.Read(ref _lastFileActivityTick)) < 600;
+                                bool congested = fileTransferActive || lastSendMs > 45;
+                                effectiveQuality = (fileTransferActive || lastSendMs > 25)
+                                    ? Math.Min(_quality, 52)
+                                    : _quality;
+                                scaleFactor = congested ? 0.75f : 1.0f;
+                            }
+                            else
+                            {
+                                effectiveQuality = Math.Clamp(_videoQualityManual, 10, 100);
+                                scaleFactor = Math.Clamp(_videoScaleFactorManual, 0.50f, 1.0f);
+                            }
+                            capturer.SetQuality(effectiveQuality);
 
-                                if (helperCursorPacket != null && helperCursorPacket.Length >= 11)
+                            byte[]? rentedBufferToReturn = null;
+                            ArraySegment<byte> frameSegment = default;
+                            byte[]? helperCursorPacket = null;
+                            bool forceKeyFrame = !firstFrameSent || Interlocked.Exchange(ref _forceNextKeyFrame, 0) != 0;
+
+                            try
+                            {
+                                bool captured = false;
+                                bool useHelperPipe = !AcessoRemotoSystemHelper.IsRunningAsSystemHelper
+                                    && AcessoRemotoScreenCapturer.IsInputDesktopSecure();
+
+                                if (useHelperPipe
+                                    && AcessoRemotoSystemHelper.TryCaptureFrameViaHelperPooled(
+                                        capturer.SelectedMonitor,
+                                        effectiveQuality,
+                                        out _,
+                                        out _,
+                                        out _,
+                                        out _,
+                                        out frameSegment,
+                                        out helperCursorPacket,
+                                        out bool isStaticUnchanged,
+                                        forceKeyFrame: forceKeyFrame,
+                                        scaleFactor: scaleFactor))
                                 {
-                                    SendCursorPacket(helperCursorPacket);
+                                    rentedBufferToReturn = frameSegment.Array;
+                                    captured = !isStaticUnchanged && frameSegment.Count > 0;
                                 }
                                 else
                                 {
-                                    try
+                                    captured = capturer.TryCaptureFrame(
+                                        out frameSegment,
+                                        out _,
+                                        out _,
+                                        out bool directStaticUnchanged,
+                                        forceKeyFrame: forceKeyFrame,
+                                        allowTiles: _viewerSupportsTiles,
+                                        scaleFactor: scaleFactor);
+
+                                    if (!captured
+                                        && !directStaticUnchanged
+                                        && !AcessoRemotoSystemHelper.IsRunningAsSystemHelper
+                                        && AcessoRemotoSystemHelper.TryCaptureFrameViaHelperPooled(
+                                            capturer.SelectedMonitor,
+                                            effectiveQuality,
+                                            out _,
+                                            out _,
+                                            out _,
+                                            out _,
+                                            out frameSegment,
+                                            out helperCursorPacket,
+                                            out bool helperStatic,
+                                            forceKeyFrame: forceKeyFrame,
+                                            scaleFactor: scaleFactor))
                                     {
-                                        var (ax, ay, aw, ah) = capturer.GetActiveBounds();
-                                        bool isClientActive = AcessoRemotoClientPriorityMonitor.IsClientActive;
-                                        if (AcessoRemotoCursorHelper.TryGetCurrentState(ax, ay, aw, ah, isClientActive, out var cursorState))
+                                        rentedBufferToReturn = frameSegment.Array;
+                                        captured = !helperStatic && frameSegment.Count > 0;
+                                    }
+                                }
+
+                                if (captured && frameSegment.Count > 0)
+                                {
+                                    long sendStartTick = Stopwatch.GetTimestamp();
+                                    await safeConn.WriteBinaryAsync(frameSegment.AsMemory(), token).ConfigureAwait(false);
+                                    lastSendMs = Stopwatch.GetElapsedTime(sendStartTick).TotalMilliseconds;
+                                    firstFrameSent = true;
+                                }
+                                else
+                                {
+                                    lastSendMs = 0;
+                                }
+                            }
+                            finally
+                            {
+                                if (rentedBufferToReturn is not null)
+                                    ArrayPool<byte>.Shared.Return(rentedBufferToReturn);
+                            }
+
+                            if (helperCursorPacket != null && helperCursorPacket.Length >= 11)
+                            {
+                                if (AcessoRemotoClientPriorityMonitor.IsClientActive)
+                                    helperCursorPacket[1] |= 2;
+                                else
+                                    helperCursorPacket[1] = (byte)(helperCursorPacket[1] & ~2);
+
+                                SendCursorPacket(helperCursorPacket);
+                            }
+                            else
+                            {
+                                try
+                                {
+                                    var (ax, ay, aw, ah) = capturer.GetActiveBounds();
+                                    bool isClientActive = AcessoRemotoClientPriorityMonitor.IsClientActive;
+                                    if (AcessoRemotoCursorHelper.TryGetCurrentState(ax, ay, aw, ah, isClientActive, out var cursorState))
+                                    {
+                                        if (AcessoRemotoCursorHelper.HasMeaningfulChange(_lastSentCursorState, cursorState))
                                         {
-                                            if (AcessoRemotoCursorHelper.HasMeaningfulChange(_lastSentCursorState, cursorState))
-                                            {
-                                                _lastSentCursorState = cursorState;
-                                                var cursorPacket = AcessoRemotoCursorHelper.CreatePacket(cursorState);
-                                                safeConn.EnqueueLatestCursorPacket(cursorPacket);
-                                            }
+                                            _lastSentCursorState = cursorState;
+                                            var cursorPacket = AcessoRemotoCursorHelper.CreatePacket(cursorState);
+                                            safeConn.EnqueueLatestCursorPacket(cursorPacket);
                                         }
                                     }
-                                    catch
-                                    {
-                                        // Ignora falhas de leitura de cursor para manter streaming contínuo
-                                    }
+                                }
+                                catch
+                                {
+                                    // Ignora falhas de leitura de cursor para manter streaming contínuo
                                 }
                             }
 
                             double totalElapsedMs = Stopwatch.GetElapsedTime(frameStartTick).TotalMilliseconds;
-                            int waitMs = Math.Max(8, intervalMs - (int)totalElapsedMs);
-                            if (lastSendMs > 25)
+                            int waitMs = Math.Max(0, (int)Math.Floor(intervalMs - totalElapsedMs));
+                            if (_videoQualityAuto && _videoFpsOverride <= 0 && lastSendMs > 25)
                             {
-                                // Se o socket de vídeo sentiu contenção na rede (ex: durante transferência de arquivos),
+                                // No modo automático, se o socket de vídeo sentiu contenção na rede,
                                 // aguarda a drenagem do buffer TCP antes de capturar o próximo quadro para zerar o atraso visual.
                                 waitMs = Math.Max(waitMs, Math.Clamp((int)(lastSendMs / 2), 12, 40));
                             }
-                            await Task.Delay(waitMs, token).ConfigureAwait(false);
+
+                            if (waitMs > 0)
+                            {
+                                await captureWakeSignal.WaitAsync(waitMs, token).ConfigureAwait(false);
+                            }
                         }
                     }
                     catch (OperationCanceledException)
@@ -1153,6 +1942,10 @@ internal static class AcessoRemotoAgentService
                     }
                     finally
                     {
+                        if (highResTimerActive && OperatingSystem.IsWindows())
+                        {
+                            try { timeEndPeriod(1); } catch { }
+                        }
                         capturer.SetQuality(_quality);
                         AppDebugLog.Info("AcessoRemoto", "Transmissão de vídeo pausada.");
                     }
@@ -1162,6 +1955,8 @@ internal static class AcessoRemotoAgentService
 
         void StopStreaming()
         {
+            StopAudioStreaming();
+
             CancellationTokenSource? toCancel;
             lock (streamLock)
             {
@@ -1181,12 +1976,339 @@ internal static class AcessoRemotoAgentService
         Task? fileChannelTask = null;
         var fileChannelLock = new object();
 
-        var fileOpsChannel = Channel.CreateBounded<AcessoRemotoMessage>(new BoundedChannelOptions(8)
+        var fileOpsChannel = Channel.CreateBounded<(AcessoRemotoMessage? Msg, byte[]? RentedBinaryPacket, int BinaryLength)>(new BoundedChannelOptions(96)
         {
             SingleReader = true,
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.Wait
         });
+
+        // Fila intermediária não-bloqueante exclusiva para fallback no canal principal:
+        // garante que o loop de leitura do WebSocket principal (OpPing/OpInput) NUNCA trave
+        // por backpressure da fila de escrita em disco.
+        var mainFallbackFileOpsChannel = Channel.CreateUnbounded<(AcessoRemotoMessage? Msg, byte[]? RentedBinaryPacket, int BinaryLength)>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = true
+        });
+
+        void DispatchDirectoryListing(string? requestedPath, CancellationToken opToken)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (!safeConn.IsOpen || opToken.IsCancellationRequested)
+                        return;
+
+                    var (entries, drives, resolvedPath, err) = AcessoRemotoFileSystem.ListDirectory(requestedPath);
+                    await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                    {
+                        Type = AcessoRemotoProtocol.TypeFsListRes,
+                        Path = resolvedPath,
+                        Drives = drives,
+                        Entries = entries,
+                        Message = err,
+                    }, opToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }, opToken);
+        }
+
+        const int MaxMainFallbackQueuedBinaryChunks = 64;
+        int mainFallbackQueuedBinaryChunks = 0;
+        int mainFallbackQueuedBulkJsonChunks = 0;
+
+        static bool IsBulkJsonFileOp(AcessoRemotoMessage? msg) =>
+            msg is not null && (msg.Type == AcessoRemotoProtocol.TypeFsUploadChunk || msg.Type == AcessoRemotoProtocol.TypeClipboardFileChunk);
+
+        var mainFallbackBridgeTask = Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (var item in mainFallbackFileOpsChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+                {
+                    if (item.RentedBinaryPacket is not null)
+                        Interlocked.Decrement(ref mainFallbackQueuedBinaryChunks);
+                    else if (IsBulkJsonFileOp(item.Msg))
+                        Interlocked.Decrement(ref mainFallbackQueuedBulkJsonChunks);
+
+                    bool forwarded = false;
+                    try
+                    {
+                        await fileOpsChannel.Writer.WriteAsync(item, ct).ConfigureAwait(false);
+                        forwarded = true;
+                    }
+                    finally
+                    {
+                        if (!forwarded && item.RentedBinaryPacket is not null)
+                        {
+                            ArrayPool<byte>.Shared.Return(item.RentedBinaryPacket);
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+            }
+            finally
+            {
+                while (mainFallbackFileOpsChannel.Reader.TryRead(out var leftover))
+                {
+                    if (leftover.RentedBinaryPacket is not null)
+                    {
+                        Interlocked.Decrement(ref mainFallbackQueuedBinaryChunks);
+                        ArrayPool<byte>.Shared.Return(leftover.RentedBinaryPacket);
+                    }
+                    else if (IsBulkJsonFileOp(leftover.Msg))
+                    {
+                        Interlocked.Decrement(ref mainFallbackQueuedBulkJsonChunks);
+                    }
+                }
+            }
+        }, ct);
+
+        async Task ProcessUploadChunkAsync(
+            string remotePath,
+            string? transferId,
+            long offset,
+            long totalSize,
+            ReadOnlyMemory<byte> chunkBytes,
+            bool isLast,
+            bool autoExtract,
+            bool suppressList,
+            CancellationToken opToken)
+        {
+            if (string.IsNullOrEmpty(remotePath) || IsTransferCancelled(transferId))
+                return;
+
+            CancellationTokenSource? uploadCts = null;
+            CancellationTokenSource? linkedUploadCts = null;
+            CancellationToken writeToken = opToken;
+            if (!string.IsNullOrEmpty(transferId))
+            {
+                uploadCts = ActiveIncomingUploadCts.GetOrAdd(transferId, _ => new CancellationTokenSource());
+                if (IsTransferCancelled(transferId))
+                {
+                    ActiveIncomingUploadCts.TryRemove(transferId, out _);
+                    try { uploadCts.Cancel(); } catch { }
+                    return;
+                }
+                linkedUploadCts = CancellationTokenSource.CreateLinkedTokenSource(opToken, uploadCts.Token);
+                writeToken = linkedUploadCts.Token;
+            }
+
+            try
+            {
+                if (autoExtract)
+                {
+                    var rawId = string.IsNullOrWhiteSpace(transferId)
+                        ? Path.GetFileName(remotePath.TrimEnd('\\', '/'))
+                        : transferId;
+                    var safeId = new string(rawId.Where(char.IsLetterOrDigit).ToArray());
+                    if (string.IsNullOrWhiteSpace(safeId))
+                        safeId = "folder";
+
+                    var tempZipPath = Path.Combine(Path.GetTempPath(), $"sistec_extract_{safeId}.zip");
+                    if (!string.IsNullOrEmpty(transferId))
+                        ActiveIncomingUploadPaths[transferId] = tempZipPath;
+
+                    try
+                    {
+                        await AcessoRemotoFileSystem.WriteFileChunkAsync(tempZipPath, offset, chunkBytes, isLast, totalSize, writeToken).ConfigureAwait(false);
+
+                        if (writeToken.IsCancellationRequested || IsTransferCancelled(transferId))
+                        {
+                            AcessoRemotoFileSystem.AbortActiveUpload(tempZipPath);
+                            AcessoRemotoFileSystem.TryDeleteFileQuietly(tempZipPath);
+                            if (!string.IsNullOrEmpty(transferId))
+                            {
+                                ActiveIncomingUploadPaths.TryRemove(transferId, out _);
+                                ActiveIncomingUploadCts.TryRemove(transferId, out _);
+                            }
+                            return;
+                        }
+
+                        if (isLast)
+                        {
+                            if (!string.IsNullOrEmpty(transferId))
+                            {
+                                ActiveIncomingUploadPaths.TryRemove(transferId, out _);
+                                ActiveIncomingUploadCts.TryRemove(transferId, out _);
+                            }
+
+                            var targetRemotePath = remotePath;
+                            bool shouldList = !suppressList;
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    AcessoRemotoFileSystem.ExtractZipSafe(tempZipPath, targetRemotePath);
+                                    if (shouldList && safeConn.IsOpen && !opToken.IsCancellationRequested)
+                                    {
+                                        var resolvedTarget = AcessoRemotoFileSystem.ResolvePath(targetRemotePath);
+                                        var dir = Path.GetDirectoryName(resolvedTarget) ?? "";
+                                        var (entries, drives, resolvedDir, _) = AcessoRemotoFileSystem.ListDirectory(dir);
+                                        await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                                        {
+                                            Type = AcessoRemotoProtocol.TypeFsListRes,
+                                            Path = resolvedDir,
+                                            Drives = drives,
+                                            Entries = entries,
+                                        }, opToken).ConfigureAwait(false);
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    AppDebugLog.Warn("AcessoRemoto", $"Falha ao extrair pasta recebida em {targetRemotePath}: {ex.Message}");
+                                }
+                                finally
+                                {
+                                    AcessoRemotoFileSystem.AbortActiveUpload(tempZipPath);
+                                    AcessoRemotoFileSystem.TryDeleteFileQuietly(tempZipPath);
+                                }
+                            }, opToken);
+                        }
+                    }
+                    catch
+                    {
+                        if (!string.IsNullOrEmpty(transferId))
+                        {
+                            ActiveIncomingUploadPaths.TryRemove(transferId, out _);
+                            ActiveIncomingUploadCts.TryRemove(transferId, out _);
+                        }
+                        AcessoRemotoFileSystem.AbortActiveUpload(tempZipPath);
+                        AcessoRemotoFileSystem.TryDeleteFileQuietly(tempZipPath);
+                        throw;
+                    }
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(transferId))
+                        ActiveIncomingUploadPaths[transferId] = remotePath;
+
+                    try
+                    {
+                        await AcessoRemotoFileSystem.WriteFileChunkAsync(remotePath, offset, chunkBytes, isLast, totalSize, writeToken).ConfigureAwait(false);
+
+                        if (writeToken.IsCancellationRequested || IsTransferCancelled(transferId))
+                        {
+                            AcessoRemotoFileSystem.AbortActiveUpload(remotePath);
+                            if (!string.IsNullOrEmpty(transferId))
+                            {
+                                ActiveIncomingUploadPaths.TryRemove(transferId, out _);
+                                ActiveIncomingUploadCts.TryRemove(transferId, out _);
+                            }
+                            return;
+                        }
+
+                        if (isLast && !string.IsNullOrEmpty(transferId))
+                        {
+                            ActiveIncomingUploadPaths.TryRemove(transferId, out _);
+                            ActiveIncomingUploadCts.TryRemove(transferId, out _);
+                        }
+                    }
+                    catch
+                    {
+                        if (!string.IsNullOrEmpty(transferId))
+                        {
+                            ActiveIncomingUploadPaths.TryRemove(transferId, out _);
+                            ActiveIncomingUploadCts.TryRemove(transferId, out _);
+                        }
+                        AcessoRemotoFileSystem.AbortActiveUpload(remotePath);
+                        throw;
+                    }
+                }
+
+                SendFileAckIfSupported(
+                    safeConn,
+                    AcessoRemotoProtocol.FileSubTypeUpload,
+                    offset + chunkBytes.Length,
+                    transferId,
+                    opToken);
+
+                if (!autoExtract && isLast && !suppressList)
+                {
+                    var resolvedTarget = AcessoRemotoFileSystem.ResolvePath(remotePath);
+                    var dir = Path.GetDirectoryName(resolvedTarget) ?? "";
+                    DispatchDirectoryListing(dir, opToken);
+                }
+            }
+            catch
+            {
+                // Ignora falha de chunk individual ou cancelamento
+            }
+            finally
+            {
+                linkedUploadCts?.Dispose();
+            }
+        }
+
+        async Task ProcessBinaryFileChunkAsync(byte[] packet, int packetLength, CancellationToken opToken)
+        {
+            Volatile.Write(ref _lastFileActivityTick, Environment.TickCount64);
+            if (!AcessoRemotoProtocol.TryParseBinaryFileChunkPacketSlice(
+                    packet.AsSpan(0, packetLength),
+                    out byte subType,
+                    out bool isLast,
+                    out bool suppressList,
+                    out bool autoExtract,
+                    out long offset,
+                    out long totalSize,
+                    out _,
+                    out string transferId,
+                    out string pathOrName,
+                    out int payloadOffset,
+                    out int payloadLength))
+            {
+                return;
+            }
+
+            if (IsTransferCancelled(transferId))
+                return;
+
+            if (subType == AcessoRemotoProtocol.FileSubTypeUpload)
+            {
+                await ProcessUploadChunkAsync(
+                    pathOrName,
+                    transferId,
+                    offset,
+                    totalSize,
+                    payloadLength > 0 ? new ReadOnlyMemory<byte>(packet, payloadOffset, payloadLength) : ReadOnlyMemory<byte>.Empty,
+                    isLast,
+                    autoExtract,
+                    suppressList,
+                    opToken).ConfigureAwait(false);
+            }
+            else if (subType == AcessoRemotoProtocol.FileSubTypeClipboard)
+            {
+                if (!string.IsNullOrEmpty(transferId))
+                {
+                    if (ActiveClipboardPullStreams.TryGetValue(transferId, out var pullStream))
+                    {
+                        var payloadMem = payloadLength > 0
+                            ? new ReadOnlyMemory<byte>(packet, payloadOffset, payloadLength)
+                            : ReadOnlyMemory<byte>.Empty;
+                        bool pushed = await pullStream.PushChunkAsync(payloadMem, offset + payloadLength, isLast, opToken).ConfigureAwait(false);
+                        if (isLast || !pushed)
+                        {
+                            ActiveClipboardPullStreams.TryRemove(transferId, out _);
+                        }
+                    }
+                    else if (!isLast && !IsTransferCancelled(transferId))
+                    {
+                        // Stream órfão/já encerrado: avisa o Viewer uma única vez para parar de transmitir
+                        MarkTransferCancelled(transferId);
+                        _ = SendTransferCancelToViewerAsync(safeConn, transferId);
+                    }
+                }
+            }
+        }
 
         async Task ProcessFileOperationItemAsync(AcessoRemotoMessage msg, CancellationToken opToken)
         {
@@ -1218,32 +2340,45 @@ internal static class AcessoRemotoAgentService
                 case AcessoRemotoProtocol.TypeClipboardFileChunk:
                 {
                     string transferId = msg.TransferId ?? "";
-                    if (!string.IsNullOrEmpty(transferId) && ActiveClipboardPullStreams.TryGetValue(transferId, out var pullStream))
+                    if (!string.IsNullOrEmpty(transferId) && !IsTransferCancelled(transferId))
                     {
-                        byte[] bytes = !string.IsNullOrEmpty(msg.ChunkB64)
-                            ? Convert.FromBase64String(msg.ChunkB64)
-                            : Array.Empty<byte>();
-                        bool isLast = msg.IsLast == true;
-                        pullStream.PushChunk(bytes, isLast, msg.Message);
-                        if (isLast || !string.IsNullOrEmpty(msg.Message))
+                        if (ActiveClipboardPullStreams.TryGetValue(transferId, out var pullStream))
                         {
-                            ActiveClipboardPullStreams.TryRemove(transferId, out _);
+                            bool isLast = msg.IsLast == true;
+                            if (!string.IsNullOrEmpty(msg.Message))
+                            {
+                                pullStream.PushChunk(Array.Empty<byte>(), isLast: true, msg.Message);
+                                ActiveClipboardPullStreams.TryRemove(transferId, out _);
+                                break;
+                            }
+
+                            byte[] bytes = !string.IsNullOrEmpty(msg.ChunkB64)
+                                ? Convert.FromBase64String(msg.ChunkB64)
+                                : Array.Empty<byte>();
+                            bool pushed = await pullStream.PushChunkAsync(bytes, (msg.Offset ?? 0) + bytes.Length, isLast, opToken).ConfigureAwait(false);
+                            if (isLast || !pushed)
+                            {
+                                ActiveClipboardPullStreams.TryRemove(transferId, out _);
+                            }
+                        }
+                        else if (msg.IsLast != true)
+                        {
+                            MarkTransferCancelled(transferId);
+                            _ = SendTransferCancelToViewerAsync(safeConn, transferId);
                         }
                     }
                     break;
                 }
 
+                case AcessoRemotoProtocol.TypeFsTransferCancel:
+                {
+                    HandleIncomingTransferCancel(msg.TransferId, msg.RemotePath ?? msg.Path);
+                    break;
+                }
+
                 case AcessoRemotoProtocol.TypeFsList:
                 {
-                    var (entries, drives, resolvedPath, err) = AcessoRemotoFileSystem.ListDirectory(msg.Path);
-                    await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
-                    {
-                        Type = AcessoRemotoProtocol.TypeFsListRes,
-                        Path = resolvedPath,
-                        Drives = drives,
-                        Entries = entries,
-                        Message = err,
-                    }, opToken).ConfigureAwait(false);
+                    DispatchDirectoryListing(msg.Path, opToken);
                     break;
                 }
 
@@ -1257,95 +2392,24 @@ internal static class AcessoRemotoAgentService
 
                 case AcessoRemotoProtocol.TypeFsUploadChunk:
                 {
+                    if (IsTransferCancelled(msg.TransferId))
+                        break;
+
                     if (!string.IsNullOrEmpty(msg.RemotePath) && msg.ChunkB64 is not null)
                     {
-                        try
-                        {
-                            var chunkBytes = msg.ChunkB64.Length > 0
-                                ? Convert.FromBase64String(msg.ChunkB64)
-                                : Array.Empty<byte>();
-                            bool isLast = msg.IsLast == true;
-                            bool autoExtract = msg.AutoExtract == true;
-
-                            if (autoExtract)
-                            {
-                                var rawId = string.IsNullOrWhiteSpace(msg.TransferId)
-                                    ? Path.GetFileName(msg.RemotePath.TrimEnd('\\', '/'))
-                                    : msg.TransferId;
-                                var safeId = new string(rawId.Where(char.IsLetterOrDigit).ToArray());
-                                if (string.IsNullOrWhiteSpace(safeId))
-                                    safeId = "folder";
-
-                                var tempZipPath = Path.Combine(Path.GetTempPath(), $"sistec_extract_{safeId}.zip");
-                                try
-                                {
-                                    AcessoRemotoFileSystem.WriteFileChunk(tempZipPath, msg.Offset ?? 0, chunkBytes, isLast);
-
-                                    if (isLast)
-                                    {
-                                        var targetRemotePath = msg.RemotePath;
-                                        bool shouldList = msg.SuppressList != true;
-                                        _ = Task.Run(async () =>
-                                        {
-                                            try
-                                            {
-                                                AcessoRemotoFileSystem.ExtractZipSafe(tempZipPath, targetRemotePath);
-                                                if (shouldList && safeConn.IsOpen && !opToken.IsCancellationRequested)
-                                                {
-                                                    var resolvedTarget = AcessoRemotoFileSystem.ResolvePath(targetRemotePath);
-                                                    var dir = Path.GetDirectoryName(resolvedTarget) ?? "";
-                                                    var (entries, drives, resolvedDir, _) = AcessoRemotoFileSystem.ListDirectory(dir);
-                                                    await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
-                                                    {
-                                                        Type = AcessoRemotoProtocol.TypeFsListRes,
-                                                        Path = resolvedDir,
-                                                        Drives = drives,
-                                                        Entries = entries,
-                                                    }, opToken).ConfigureAwait(false);
-                                                }
-                                            }
-                                            catch (Exception ex)
-                                            {
-                                                AppDebugLog.Warn("AcessoRemoto", $"Falha ao extrair pasta recebida em {targetRemotePath}: {ex.Message}");
-                                            }
-                                            finally
-                                            {
-                                                AcessoRemotoFileSystem.CloseActiveUpload(tempZipPath);
-                                                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
-                                            }
-                                        }, opToken);
-                                    }
-                                }
-                                catch
-                                {
-                                    AcessoRemotoFileSystem.CloseActiveUpload(tempZipPath);
-                                    try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
-                                    throw;
-                                }
-                            }
-                            else
-                            {
-                                AcessoRemotoFileSystem.WriteFileChunk(msg.RemotePath, msg.Offset ?? 0, chunkBytes, isLast);
-                            }
-
-                            if (!autoExtract && isLast && msg.SuppressList != true)
-                            {
-                                var resolvedTarget = AcessoRemotoFileSystem.ResolvePath(msg.RemotePath);
-                                var dir = Path.GetDirectoryName(resolvedTarget) ?? "";
-                                var (entries, drives, resolvedDir, _) = AcessoRemotoFileSystem.ListDirectory(dir);
-                                await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
-                                {
-                                    Type = AcessoRemotoProtocol.TypeFsListRes,
-                                    Path = resolvedDir,
-                                    Drives = drives,
-                                    Entries = entries,
-                                }, opToken).ConfigureAwait(false);
-                            }
-                        }
-                        catch
-                        {
-                            // Ignora falha de chunk individual
-                        }
+                        var chunkBytes = msg.ChunkB64.Length > 0
+                            ? Convert.FromBase64String(msg.ChunkB64)
+                            : Array.Empty<byte>();
+                        await ProcessUploadChunkAsync(
+                            msg.RemotePath,
+                            msg.TransferId,
+                            msg.Offset ?? 0,
+                            msg.TotalSize ?? -1,
+                            chunkBytes,
+                            isLast: msg.IsLast == true,
+                            autoExtract: msg.AutoExtract == true,
+                            suppressList: msg.SuppressList == true,
+                            opToken).ConfigureAwait(false);
                     }
                     break;
                 }
@@ -1359,14 +2423,7 @@ internal static class AcessoRemotoAgentService
                         if (msg.SuppressList != true)
                         {
                             var dir = Path.GetDirectoryName(resolvedTarget) ?? "";
-                            var (entries, drives, resolvedDir, _) = AcessoRemotoFileSystem.ListDirectory(dir);
-                            await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
-                            {
-                                Type = AcessoRemotoProtocol.TypeFsListRes,
-                                Path = resolvedDir,
-                                Drives = drives,
-                                Entries = entries,
-                            }, opToken).ConfigureAwait(false);
+                            DispatchDirectoryListing(dir, opToken);
                         }
                     }
                     break;
@@ -1381,14 +2438,7 @@ internal static class AcessoRemotoAgentService
                         if (msg.SuppressList != true)
                         {
                             var dir = Path.GetDirectoryName(resolvedTarget) ?? "";
-                            var (entries, drives, resolvedDir, _) = AcessoRemotoFileSystem.ListDirectory(dir);
-                            await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
-                            {
-                                Type = AcessoRemotoProtocol.TypeFsListRes,
-                                Path = resolvedDir,
-                                Drives = drives,
-                                Entries = entries,
-                            }, opToken).ConfigureAwait(false);
+                            DispatchDirectoryListing(dir, opToken);
                         }
                     }
                     break;
@@ -1400,22 +2450,36 @@ internal static class AcessoRemotoAgentService
         {
             try
             {
-                await foreach (var fileMsg in fileOpsChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+                await foreach (var item in fileOpsChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
                 {
-                    bool active;
-                    lock (SyncRoot)
-                    {
-                        active = _isSessionActive;
-                    }
-                    if (!active)
-                        continue;
-
                     try
                     {
-                        await ProcessFileOperationItemAsync(fileMsg, ct).ConfigureAwait(false);
+                        bool active;
+                        lock (SyncRoot)
+                        {
+                            active = _isSessionActive;
+                        }
+                        if (!active)
+                            continue;
+
+                        if (item.RentedBinaryPacket is not null)
+                        {
+                            await ProcessBinaryFileChunkAsync(item.RentedBinaryPacket, item.BinaryLength, ct).ConfigureAwait(false);
+                        }
+                        else if (item.Msg is not null)
+                        {
+                            await ProcessFileOperationItemAsync(item.Msg, ct).ConfigureAwait(false);
+                        }
                     }
                     catch
                     {
+                    }
+                    finally
+                    {
+                        if (item.RentedBinaryPacket is not null)
+                        {
+                            ArrayPool<byte>.Shared.Return(item.RentedBinaryPacket);
+                        }
                     }
                 }
             }
@@ -1424,6 +2488,14 @@ internal static class AcessoRemotoAgentService
             }
             catch
             {
+            }
+            finally
+            {
+                while (fileOpsChannel.Reader.TryRead(out var leftover))
+                {
+                    if (leftover.RentedBinaryPacket is not null)
+                        ArrayPool<byte>.Shared.Return(leftover.RentedBinaryPacket);
+                }
             }
         }, ct);
 
@@ -1478,27 +2550,27 @@ internal static class AcessoRemotoAgentService
                         var settings = AppSettingsStore.Load();
                         var hostToken = AppSettingsStore.EnsureRemotoHostToken(settings);
 
-                        using var wsFile = new ClientWebSocket();
-                        wsFile.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+                        var fileUri = AcessoRemotoProtocol.BuildFileChannelUri(uri);
+                        ClientWebSocket? wsFile = null;
 
                         try
                         {
-                            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                            connectCts.CancelAfter(TimeSpan.FromSeconds(10));
-                            await wsFile.ConnectAsync(uri, connectCts.Token).ConfigureAwait(false);
+                            wsFile = await ConnectDedicatedFileSocketAsync(fileUri, uri, token).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
                         {
+                            wsFile?.Dispose();
                             break;
                         }
                         catch
                         {
+                            wsFile?.Dispose();
                             if (await DelayOrCancelAsync(2000, token).ConfigureAwait(false))
                                 break;
                             continue;
                         }
 
-                        using var fileSafeConn = new SafeWebSocketConnection(wsFile);
+                        using var fileSafeConn = new SafeWebSocketConnection(wsFile, AcessoRemotoProtocol.DedicatedWebSocketBufferSize);
                         try
                         {
                             var regFileMsg = new AcessoRemotoMessage
@@ -1541,16 +2613,56 @@ internal static class AcessoRemotoAgentService
 
                             while (!token.IsCancellationRequested && fileSafeConn.IsOpen && safeConn.IsOpen)
                             {
-                                var (msgType, data) = await fileSafeConn.ReadFullMessageAsync(token).ConfigureAwait(false);
+                                var (msgType, data) = await fileSafeConn.ReadFullMessageMemoryAsync(token).ConfigureAwait(false);
                                 if (msgType == WebSocketMessageType.Close)
                                     break;
+
+                                if (msgType == WebSocketMessageType.Binary && data.Length > 0)
+                                {
+                                    bool isSessionActive;
+                                    lock (SyncRoot)
+                                    {
+                                        isSessionActive = _isSessionActive;
+                                    }
+                                    if (!isSessionActive)
+                                        continue;
+
+                                    if (data.Span[0] == AcessoRemotoProtocol.OpFileAck)
+                                    {
+                                        HandleIncomingFileAck(data.Span);
+                                    }
+                                    else if (data.Span[0] == AcessoRemotoProtocol.OpFileChunk)
+                                    {
+                                        if (AcessoRemotoProtocol.TryPeekBinaryFileChunkTransferId(data.Span, out var peekTid) &&
+                                            IsTransferCancelled(peekTid))
+                                        {
+                                            continue;
+                                        }
+
+                                        int pktLen = data.Length;
+                                        byte[] rented = ArrayPool<byte>.Shared.Rent(pktLen);
+                                        data.Span.CopyTo(rented);
+                                        bool queued = false;
+                                        try
+                                        {
+                                            await fileOpsChannel.Writer.WriteAsync((null, rented, pktLen), token).ConfigureAwait(false);
+                                            queued = true;
+                                        }
+                                        finally
+                                        {
+                                            if (!queued)
+                                                ArrayPool<byte>.Shared.Return(rented);
+                                        }
+                                    }
+                                    continue;
+                                }
 
                                 if (msgType == WebSocketMessageType.Text && data.Length > 0)
                                 {
                                     AcessoRemotoMessage? fMsg;
                                     try
                                     {
-                                        fMsg = JsonSerializer.Deserialize<AcessoRemotoMessage>(data);
+                                        fMsg = JsonSerializer.Deserialize<AcessoRemotoMessage>(data.Span);
                                     }
                                     catch
                                     {
@@ -1568,7 +2680,27 @@ internal static class AcessoRemotoAgentService
                                     if (!isSessionActive)
                                         continue;
 
-                                    await fileOpsChannel.Writer.WriteAsync(fMsg, token).ConfigureAwait(false);
+                                    // Cancelamento e listagem de diretório nunca entram na fila de escrita de chunks para resposta instantânea.
+                                    if (string.Equals(fMsg.Type, AcessoRemotoProtocol.TypeFsTransferCancel, StringComparison.Ordinal))
+                                    {
+                                        HandleIncomingTransferCancel(fMsg.TransferId, fMsg.RemotePath ?? fMsg.Path);
+                                        continue;
+                                    }
+
+                                    if (string.Equals(fMsg.Type, AcessoRemotoProtocol.TypeFsList, StringComparison.Ordinal))
+                                    {
+                                        DispatchDirectoryListing(fMsg.Path, ct);
+                                        continue;
+                                    }
+
+                                    if ((string.Equals(fMsg.Type, AcessoRemotoProtocol.TypeFsUploadChunk, StringComparison.Ordinal) ||
+                                         string.Equals(fMsg.Type, AcessoRemotoProtocol.TypeClipboardFileChunk, StringComparison.Ordinal)) &&
+                                        IsTransferCancelled(fMsg.TransferId))
+                                    {
+                                        continue;
+                                    }
+
+                                    await fileOpsChannel.Writer.WriteAsync((fMsg, null, 0), token).ConfigureAwait(false);
                                 }
                             }
                         }
@@ -1632,6 +2764,32 @@ internal static class AcessoRemotoAgentService
             }
         }
 
+        static async Task SendPongAsync(SafeWebSocketConnection conn, byte[] pongPacket, CancellationToken token)
+        {
+            try
+            {
+                await conn.WriteBinaryAsync(pongPacket, token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        static async Task SendJsonPongAsync(SafeWebSocketConnection conn, long? ts, CancellationToken token)
+        {
+            try
+            {
+                await conn.WriteJsonAsync(new AcessoRemotoMessage
+                {
+                    Type = AcessoRemotoProtocol.TypeLatencyPong,
+                    Timestamp = ts,
+                }, token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
         async Task ActivateSessionAsync(string? techName, string? techAvatar, bool isUnattended)
         {
             var monitors = capturer.RefreshMonitors();
@@ -1666,6 +2824,11 @@ internal static class AcessoRemotoAgentService
                 Monitors = monitors,
                 MonitorIndex = 0,
                 AutoExtract = true,
+                SupportsTiles = true,
+                SupportsBinaryFiles = true,
+                SupportsFileFlowControl = true,
+                SupportsVideoSettings = true,
+                SupportsAudio = true,
             }, ct).ConfigureAwait(false);
 
             UpdateState(
@@ -1681,7 +2844,20 @@ internal static class AcessoRemotoAgentService
                 ? "Técnico conectou via acesso não supervisionado."
                 : "Técnico conectou à sessão de suporte.");
             StartStreaming();
+            StartAudioStreaming();
             RaiseSessionStarted();
+        }
+
+        int failedPasswordAttempts = 0;
+        long lastGlpiPasswordRefreshTick = 0;
+
+        static bool FixedTimeSecretEquals(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b))
+                return false;
+            var aBytes = Encoding.UTF8.GetBytes(a);
+            var bBytes = Encoding.UTF8.GetBytes(b);
+            return aBytes.Length == bBytes.Length && CryptographicOperations.FixedTimeEquals(aBytes, bBytes);
         }
 
         async Task HandlePasswordAuthAsync(AcessoRemotoMessage authMsg)
@@ -1707,9 +2883,21 @@ internal static class AcessoRemotoAgentService
                 return;
             }
 
+            if (failedPasswordAttempts >= 5)
+            {
+                AppDebugLog.Warn("AcessoRemoto", "Tentativa de autenticação manual bloqueada por excesso de falhas nesta sessão.");
+                await safeConn.WriteJsonAsync(new AcessoRemotoMessage
+                {
+                    Type = AcessoRemotoProtocol.TypeAuthPasswordResult,
+                    Success = false,
+                    Message = "Muitas tentativas incorretas nesta sessão. Aguarde a aceitação do utilizador ou tente novamente mais tarde."
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
             var attemptPwd = (authMsg.Password ?? "").Trim();
 
-            if (string.IsNullOrWhiteSpace(expectedPwd) || !string.Equals(attemptPwd, expectedPwd, StringComparison.Ordinal))
+            if (string.IsNullOrWhiteSpace(expectedPwd) || !FixedTimeSecretEquals(attemptPwd, expectedPwd))
             {
                 var loadedSettings = AppSettingsStore.Load();
                 var loadedPwd = (loadedSettings.RemotoUnattendedPassword ?? "").Trim();
@@ -1724,14 +2912,19 @@ internal static class AcessoRemotoAgentService
                 }
             }
 
-            if (!string.IsNullOrEmpty(attemptPwd) && !string.Equals(attemptPwd, expectedPwd, StringComparison.Ordinal))
+            if (!string.IsNullOrEmpty(attemptPwd) && !FixedTimeSecretEquals(attemptPwd, expectedPwd))
             {
-                await TryRefreshPasswordFromGlpiWithoutReconnectAsync().ConfigureAwait(false);
-                lock (SyncRoot)
+                long nowTick = Environment.TickCount64;
+                if (lastGlpiPasswordRefreshTick == 0 || (nowTick - lastGlpiPasswordRefreshTick) >= 10_000)
                 {
-                    expectedPwd = !string.IsNullOrWhiteSpace(_unattendedPassword)
-                        ? _unattendedPassword.Trim()
-                        : (_password?.Trim() ?? "");
+                    lastGlpiPasswordRefreshTick = nowTick;
+                    await TryRefreshPasswordFromGlpiWithoutReconnectAsync().ConfigureAwait(false);
+                    lock (SyncRoot)
+                    {
+                        expectedPwd = !string.IsNullOrWhiteSpace(_unattendedPassword)
+                            ? _unattendedPassword.Trim()
+                            : (_password?.Trim() ?? "");
+                    }
                 }
             }
 
@@ -1748,8 +2941,9 @@ internal static class AcessoRemotoAgentService
                 return;
             }
 
-            if (!string.Equals(attemptPwd, expectedPwd, StringComparison.Ordinal))
+            if (!FixedTimeSecretEquals(attemptPwd, expectedPwd))
             {
+                failedPasswordAttempts++;
                 AppDebugLog.Warn("AcessoRemoto", "Tentativa de autenticação manual por senha recusada (senha incorreta).");
                 await safeConn.WriteJsonAsync(new AcessoRemotoMessage
                 {
@@ -1760,13 +2954,12 @@ internal static class AcessoRemotoAgentService
                 return;
             }
 
+            failedPasswordAttempts = 0;
             AppDebugLog.Info("AcessoRemoto", "Sessão autorizada manualmente via senha durante espera de aceitação.");
             var tName = !string.IsNullOrWhiteSpace(authMsg.TechnicianName)
                 ? authMsg.TechnicianName
                 : (!string.IsNullOrWhiteSpace(authMsg.Sender) ? authMsg.Sender : "Técnico de Suporte");
             var tAvatar = authMsg.TechnicianAvatar;
-
-            await ActivateSessionAsync(tName, tAvatar, isUnattended: true).ConfigureAwait(false);
 
             await safeConn.WriteJsonAsync(new AcessoRemotoMessage
             {
@@ -1774,18 +2967,97 @@ internal static class AcessoRemotoAgentService
                 Success = true,
                 Unattended = true
             }, ct).ConfigureAwait(false);
+
+            await ActivateSessionAsync(tName, tAvatar, isUnattended: true).ConfigureAwait(false);
         }
+
+        var inputChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(128)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
+        byte[]? latestHostMouseMove = null;
+        using var inputWakeSignal = new SemaphoreSlim(0, 1);
+
+        void SignalInputWake()
+        {
+            try
+            {
+                if (inputWakeSignal.CurrentCount == 0)
+                    inputWakeSignal.Release();
+            }
+            catch { }
+        }
+
+        var inputWorkerTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    await inputWakeSignal.WaitAsync(ct).ConfigureAwait(false);
+
+                    while (inputChannel.Reader.TryRead(out var pkt))
+                    {
+                        if (AcessoRemotoClientPriorityMonitor.IsClientActive)
+                            continue;
+
+                        var (ax, ay, aw, ah) = capturer.GetActiveBounds();
+                        AcessoRemotoInputHandler.HandleInputPacket(pkt, ax, ay, aw, ah);
+
+                        if (pkt.Length >= 2 && pkt[0] == AcessoRemotoProtocol.OpInput
+                            && pkt[1] is AcessoRemotoProtocol.InputMouseDown
+                                or AcessoRemotoProtocol.InputMouseUp
+                                or AcessoRemotoProtocol.InputMouseWheel
+                                or AcessoRemotoProtocol.InputKeyDown
+                                or AcessoRemotoProtocol.InputSpecialCad)
+                        {
+                            SignalCaptureWake();
+                        }
+                    }
+
+                    var movePkt = Interlocked.Exchange(ref latestHostMouseMove, null);
+                    if (movePkt is not null && !AcessoRemotoClientPriorityMonitor.IsClientActive)
+                    {
+                        var (ax, ay, aw, ah) = capturer.GetActiveBounds();
+                        AcessoRemotoInputHandler.HandleInputPacket(movePkt, ax, ay, aw, ah);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+            }
+        }, ct);
 
         try
         {
             while (!ct.IsCancellationRequested && safeConn.IsOpen)
             {
-                var (msgType, data) = await safeConn.ReadFullMessageAsync(ct).ConfigureAwait(false);
+                var (msgType, data) = await safeConn.ReadFullMessageMemoryAsync(ct).ConfigureAwait(false);
                 if (msgType == WebSocketMessageType.Close)
                     break;
 
                 if (msgType == WebSocketMessageType.Binary)
                 {
+                    if (data.Length >= 9 && data.Span[0] == AcessoRemotoProtocol.OpPing)
+                    {
+                        var pong = new byte[9];
+                        pong[0] = AcessoRemotoProtocol.OpPong;
+                        data.Span.Slice(1, 8).CopyTo(pong.AsSpan(1, 8));
+                        _ = SendPongAsync(safeConn, pong, ct);
+                        continue;
+                    }
+
+                    if (data.Length >= AcessoRemotoProtocol.BinaryFileAckHeaderSize && data.Span[0] == AcessoRemotoProtocol.OpFileAck)
+                    {
+                        HandleIncomingFileAck(data.Span);
+                        continue;
+                    }
+
                     bool active;
                     lock (SyncRoot)
                     {
@@ -1793,11 +3065,57 @@ internal static class AcessoRemotoAgentService
                     }
                     if (active)
                     {
-                        if (AcessoRemotoClientPriorityMonitor.IsClientActive)
-                            continue;
+                        var (pendingFileChunk, pendingLen) = ProcessBinaryPayloadSync(data);
+                        if (pendingFileChunk != null)
+                        {
+                            // Nunca bloqueia o loop de leitura do canal principal e limita RAM de fallback (máx. 64 chunks).
+                            if (Interlocked.Increment(ref mainFallbackQueuedBinaryChunks) <= MaxMainFallbackQueuedBinaryChunks &&
+                                mainFallbackFileOpsChannel.Writer.TryWrite((null, pendingFileChunk, pendingLen)))
+                            {
+                                continue;
+                            }
 
-                        var (ax, ay, aw, ah) = capturer.GetActiveBounds();
-                        AcessoRemotoInputHandler.HandleInputPacket(data, ax, ay, aw, ah);
+                            Interlocked.Decrement(ref mainFallbackQueuedBinaryChunks);
+                            ArrayPool<byte>.Shared.Return(pendingFileChunk);
+                            continue;
+                        }
+                    }
+
+                    (byte[]? Rented, int Length) ProcessBinaryPayloadSync(ReadOnlyMemory<byte> payloadMemory)
+                    {
+                        var span = payloadMemory.Span;
+
+                        if (span.Length > 0 && span[0] == AcessoRemotoProtocol.OpFileChunk)
+                        {
+                            if (AcessoRemotoProtocol.TryPeekBinaryFileChunkTransferId(span, out var peekTid) &&
+                                IsTransferCancelled(peekTid))
+                            {
+                                return (null, 0);
+                            }
+
+                            byte[] rented = ArrayPool<byte>.Shared.Rent(span.Length);
+                            span.CopyTo(rented);
+                            return (rented, span.Length);
+                        }
+
+                        if (AcessoRemotoClientPriorityMonitor.IsClientActive)
+                            return (null, 0);
+
+                        if (span.Length >= 2 && span[0] == AcessoRemotoProtocol.OpInput)
+                        {
+                            TransferFlowController.NotifyUserInputActivity();
+                            if (span[1] == AcessoRemotoProtocol.InputMouseMove)
+                            {
+                                Interlocked.Exchange(ref latestHostMouseMove, span.ToArray());
+                            }
+                            else
+                            {
+                                inputChannel.Writer.TryWrite(span.ToArray());
+                            }
+                            SignalInputWake();
+                        }
+
+                        return (null, 0);
                     }
                 }
                 else if (msgType == WebSocketMessageType.Text && data.Length > 0)
@@ -1805,7 +3123,7 @@ internal static class AcessoRemotoAgentService
                     AcessoRemotoMessage? msg;
                     try
                     {
-                        msg = JsonSerializer.Deserialize<AcessoRemotoMessage>(data);
+                        msg = JsonSerializer.Deserialize<AcessoRemotoMessage>(data.Span);
                     }
                     catch
                     {
@@ -1821,7 +3139,8 @@ internal static class AcessoRemotoAgentService
                         AcessoRemotoProtocol.TypeTechnicianInfo or
                         AcessoRemotoProtocol.TypeAuthPassword or
                         AcessoRemotoProtocol.TypeSessionStarted or
-                        AcessoRemotoProtocol.TypeSessionEnded))
+                        AcessoRemotoProtocol.TypeSessionEnded or
+                        AcessoRemotoProtocol.TypeLatencyPing))
                     {
                         bool isSessionActive;
                         lock (SyncRoot)
@@ -1838,6 +3157,11 @@ internal static class AcessoRemotoAgentService
 
                     switch (msg.Type)
                     {
+                        case AcessoRemotoProtocol.TypeLatencyPing:
+                        {
+                            _ = SendJsonPongAsync(safeConn, msg.Timestamp, ct);
+                            break;
+                        }
                         case AcessoRemotoProtocol.TypeConfigUpdated:
                         {
                             var isUnattended = msg.Unattended == true;
@@ -1865,10 +3189,29 @@ internal static class AcessoRemotoAgentService
                         {
                             var tName = msg.TechnicianName ?? msg.Sender ?? "";
                             var tAvatar = msg.TechnicianAvatar;
+                            if (msg.SupportsTiles.HasValue)
+                                _viewerSupportsTiles = msg.SupportsTiles.Value;
+                            if (msg.SupportsBinaryFiles.HasValue)
+                                _viewerSupportsBinaryFiles = msg.SupportsBinaryFiles.Value;
+                            if (msg.SupportsFileFlowControl.HasValue)
+                                _viewerSupportsFileFlowControl = msg.SupportsFileFlowControl.Value;
+                            if (msg.SupportsAudio.HasValue)
+                                _viewerSupportsAudio = msg.SupportsAudio.Value;
+                            if (msg.AudioEnabled.HasValue)
+                                _audioEnabledByViewer = msg.AudioEnabled.Value;
+                            bool activeAfterTechInfo;
                             lock (SyncRoot)
                             {
                                 _connectedTechnicianName = !string.IsNullOrWhiteSpace(tName) ? tName : "Técnico de Suporte";
                                 _connectedTechnicianAvatar = !string.IsNullOrWhiteSpace(tAvatar) ? tAvatar : null;
+                                activeAfterTechInfo = _isSessionActive;
+                            }
+                            if (activeAfterTechInfo && _viewerSupportsAudio)
+                            {
+                                if (_audioEnabledByViewer)
+                                    StartAudioStreaming();
+                                else
+                                    StopAudioStreaming();
                             }
                             AcessoRemotoPromptForm.UpdateTechnicianInfo(tName, tAvatar);
                             RaiseStateChanged();
@@ -1888,6 +3231,8 @@ internal static class AcessoRemotoAgentService
 
                         case AcessoRemotoProtocol.TypeSessionStarted:
                         {
+                            failedPasswordAttempts = 0;
+                            lastGlpiPasswordRefreshTick = 0;
                             var techName = !string.IsNullOrWhiteSpace(msg.TechnicianName)
                                 ? msg.TechnicianName
                                 : (!string.IsNullOrWhiteSpace(msg.Sender) ? msg.Sender : "Técnico de Suporte");
@@ -1921,6 +3266,34 @@ internal static class AcessoRemotoAgentService
                                 AppDebugLog.Info("AcessoRemoto", "Sessão não supervisionada autorizada por senha fixa.");
                                 await ActivateSessionAsync(techName, techAvatar, isUnattended: true).ConfigureAwait(false);
                                 break;
+                            }
+
+                            // Se estivermos no processo auxiliar LocalSystem (--remoto-system-helper) e o utilizador
+                            // já estiver logado mas com o SistecHub fechado (sem interface para exibir o prompt de aceitação),
+                            // não devemos deixar o técnico preso aguardando aceitação fantasma se não houver senha configurada.
+                            if (AcessoRemotoSystemHelper.IsRunningAsSystemHelper
+                                && !RemotoSasCoordinator.IsUserAgentActiveOnMachine()
+                                && InteractiveUserAppLauncher.HasActiveInteractiveUserSessionWithShell())
+                            {
+                                string currentPwd;
+                                lock (SyncRoot)
+                                {
+                                    currentPwd = !string.IsNullOrWhiteSpace(_unattendedPassword)
+                                        ? _unattendedPassword.Trim()
+                                        : (_password?.Trim() ?? "");
+                                }
+
+                                if (string.IsNullOrEmpty(currentPwd))
+                                {
+                                    StopFileChannel();
+                                    AppDebugLog.Warn("AcessoRemoto", "Solicitação supervisionada recusada no SystemHelper porque o SistecHub do utilizador está fechado.");
+                                    await safeConn.WriteJsonAsync(new AcessoRemotoMessage
+                                    {
+                                        Type = AcessoRemotoProtocol.TypeError,
+                                        Message = "O SistecHub está fechado no computador remoto."
+                                    }, ct).ConfigureAwait(false);
+                                    break;
+                                }
                             }
 
                             UpdateState(
@@ -1977,6 +3350,13 @@ internal static class AcessoRemotoAgentService
 
                         case AcessoRemotoProtocol.TypeSessionEnded:
                         {
+                            failedPasswordAttempts = 0;
+                            lastGlpiPasswordRefreshTick = 0;
+                            _viewerSupportsTiles = false;
+                            _viewerSupportsBinaryFiles = false;
+                            _viewerSupportsFileFlowControl = false;
+                            _viewerSupportsAudio = false;
+                            TransferFlowController.Reset();
                             lock (SyncRoot)
                             {
                                 _connectedTechnicianName = null;
@@ -1985,12 +3365,7 @@ internal static class AcessoRemotoAgentService
                             }
                             AcessoRemotoPromptForm.CloseIfOpen();
                             AcessoRemotoInputHandler.BlockUserInput(false);
-                            AcessoRemotoFileSystem.CloseAllActiveUploads();
-                            foreach (var kv in ActiveClipboardPullStreams)
-                            {
-                                if (ActiveClipboardPullStreams.TryRemove(kv.Key, out var ps))
-                                    ps.PushChunk(Array.Empty<byte>(), true, "Sessão remota encerrada durante a transferência.");
-                            }
+                            ResetSessionTransferAndVideoState();
                             StopFileChannel();
                             StopStreaming();
 
@@ -2018,15 +3393,81 @@ internal static class AcessoRemotoAgentService
                             break;
                         }
 
+                        case AcessoRemotoProtocol.TypeVideoSettings:
+                        {
+                            bool isAuto = msg.QualityAuto ?? (!msg.Quality.HasValue || msg.Quality.Value <= 0);
+                            int manualQuality = msg.Quality.HasValue
+                                ? Math.Clamp(msg.Quality.Value, 10, 100)
+                                : _quality;
+                            int fpsOverride = msg.Fps.HasValue && msg.Fps.Value > 0
+                                ? Math.Clamp(msg.Fps.Value, 10, 60)
+                                : 0;
+                            float manualScale = isAuto
+                                ? 1.0f
+                                : AcessoRemotoProtocol.ComputeManualVideoScaleFactor(manualQuality, msg.ScaleFactor);
+
+                            _videoQualityAuto = isAuto;
+                            _videoQualityManual = manualQuality;
+                            _videoFpsOverride = fpsOverride;
+                            _videoScaleFactorManual = manualScale;
+                            Interlocked.Exchange(ref _forceNextKeyFrame, 1);
+                            capturer.ResetFrameDiffCache();
+                            SignalCaptureWake();
+                            AppDebugLog.Info(
+                                "AcessoRemoto",
+                                $"Configuração de vídeo atualizada: Qualidade={(isAuto ? "Auto" : manualQuality + "%")}, Escala={(int)Math.Round(manualScale * 100)}%, FPS={(fpsOverride > 0 ? fpsOverride.ToString() : "Auto")}");
+
+                            await safeConn.WriteJsonAsync(new AcessoRemotoMessage
+                            {
+                                Type = AcessoRemotoProtocol.TypeVideoSettingsStatus,
+                                QualityAuto = isAuto,
+                                Quality = isAuto ? null : manualQuality,
+                                Fps = fpsOverride > 0 ? fpsOverride : null,
+                                ScaleFactor = isAuto ? null : manualScale,
+                            }, ct).ConfigureAwait(false);
+                            break;
+                        }
+
+                        case AcessoRemotoProtocol.TypeAudioSettings:
+                        {
+                            bool enableAudio = msg.AudioEnabled ?? true;
+                            _viewerSupportsAudio = true;
+                            _audioEnabledByViewer = enableAudio;
+
+                            if (enableAudio)
+                            {
+                                StartAudioStreaming();
+                            }
+                            else
+                            {
+                                StopAudioStreaming();
+                            }
+
+                            AppDebugLog.Info("AcessoRemoto", $"Configuração de áudio remoto atualizada: Ativo = {enableAudio}");
+                            await SendAudioSettingsStatusAsync(enableAudio, _hostAudioAvailable, _hostAudioUnavailableReason).ConfigureAwait(false);
+                            break;
+                        }
+
+                        case AcessoRemotoProtocol.TypeFsTransferCancel:
+                        {
+                            HandleIncomingTransferCancel(msg.TransferId, msg.RemotePath ?? msg.Path);
+                            break;
+                        }
+
                         case AcessoRemotoProtocol.TypeBlockInput:
                         {
                             bool block = msg.Blocked ?? false;
+                            if (block)
+                                AcessoRemotoClientPriorityMonitor.SetUserBlockedLocally(true);
+
                             var (success, errStr) = AcessoRemotoInputHandler.BlockUserInput(block);
+                            bool effectiveBlocked;
                             lock (SyncRoot)
                             {
                                 _isInputBlocked = block && success;
+                                effectiveBlocked = _isInputBlocked;
                             }
-                            AcessoRemotoClientPriorityMonitor.SetUserBlockedLocally(_isInputBlocked);
+                            AcessoRemotoClientPriorityMonitor.SetUserBlockedLocally(effectiveBlocked);
                             RaiseStateChanged();
 
                             await safeConn.WriteJsonAsync(new AcessoRemotoMessage
@@ -2073,19 +3514,41 @@ internal static class AcessoRemotoAgentService
                             break;
                         }
 
+                        case AcessoRemotoProtocol.TypeFsList:
+                        {
+                            DispatchDirectoryListing(msg.Path, ct);
+                            break;
+                        }
+
+                        case AcessoRemotoProtocol.TypeClipboardFileChunk:
+                        case AcessoRemotoProtocol.TypeFsUploadChunk:
+                        {
+                            if (IsTransferCancelled(msg.TransferId))
+                                break;
+
+                            // Limita fila de fallback JSON no canal principal para evitar acúmulo ilimitado de RAM.
+                            if (Interlocked.Increment(ref mainFallbackQueuedBulkJsonChunks) <= MaxMainFallbackQueuedBinaryChunks)
+                            {
+                                if (!mainFallbackFileOpsChannel.Writer.TryWrite((msg, null, 0)))
+                                {
+                                    Interlocked.Decrement(ref mainFallbackQueuedBulkJsonChunks);
+                                }
+                            }
+                            else
+                            {
+                                Interlocked.Decrement(ref mainFallbackQueuedBulkJsonChunks);
+                            }
+                            break;
+                        }
+
                         case AcessoRemotoProtocol.TypeClipboardFilesAdvertisement:
                         case AcessoRemotoProtocol.TypeClipboardFileRequest:
-                        case AcessoRemotoProtocol.TypeClipboardFileChunk:
-                        case AcessoRemotoProtocol.TypeFsList:
                         case AcessoRemotoProtocol.TypeFsDownloadStart:
-                        case AcessoRemotoProtocol.TypeFsUploadChunk:
                         case AcessoRemotoProtocol.TypeFsDelete:
                         case AcessoRemotoProtocol.TypeFsMkdir:
                         {
-                            if (!fileOpsChannel.Writer.TryWrite(msg))
-                            {
-                                await fileOpsChannel.Writer.WriteAsync(msg, ct).ConfigureAwait(false);
-                            }
+                            // Nunca bloqueia o loop principal do WebSocket em operações de arquivo.
+                            mainFallbackFileOpsChannel.Writer.TryWrite((msg, null, 0));
                             break;
                         }
                     }
@@ -2094,16 +3557,19 @@ internal static class AcessoRemotoAgentService
         }
         finally
         {
+            inputChannel.Writer.TryComplete();
+            mainFallbackFileOpsChannel.Writer.TryComplete();
             fileOpsChannel.Writer.TryComplete();
+            StopFileChannel();
+            try { await Task.WhenAny(fileOpsConsumerTask, Task.Delay(500)).ConfigureAwait(false); } catch { }
+            _viewerSupportsTiles = false;
+            _viewerSupportsBinaryFiles = false;
+            _viewerSupportsFileFlowControl = false;
+            _viewerSupportsAudio = false;
+            TransferFlowController.Reset();
             _currentCapturer = null;
             _lastSentCursorState = null;
-            AcessoRemotoFileSystem.CloseAllActiveUploads();
-            foreach (var kv in ActiveClipboardPullStreams)
-            {
-                if (ActiveClipboardPullStreams.TryRemove(kv.Key, out var ps))
-                    ps.PushChunk(Array.Empty<byte>(), true, "Sessão remota encerrada durante a transferência.");
-            }
-            StopFileChannel();
+            ResetSessionTransferAndVideoState();
             StopStreaming();
             AcessoRemotoInputHandler.BlockUserInput(false);
             AcessoRemotoClientPriorityMonitor.SetUserBlockedLocally(false);
@@ -2125,7 +3591,20 @@ internal static class AcessoRemotoAgentService
             return null;
 
         string transferId = Guid.NewGuid().ToString("N");
-        var pullStream = new RemoteClipboardPullStream(item.Size);
+        var pullStream = new RemoteClipboardPullStream(
+            item.Size,
+            onChunkConsumed: ackedOffset => SendFileAckIfSupported(
+                safeConn,
+                AcessoRemotoProtocol.FileSubTypeClipboard,
+                ackedOffset,
+                transferId,
+                ct),
+            onCancelled: () =>
+            {
+                MarkTransferCancelled(transferId);
+                ActiveClipboardPullStreams.TryRemove(transferId, out _);
+                _ = SendTransferCancelToViewerAsync(safeConn, transferId);
+            });
         ActiveClipboardPullStreams[transferId] = pullStream;
 
         _ = Task.Run(async () =>
@@ -2147,6 +3626,67 @@ internal static class AcessoRemotoAgentService
         }, ct);
 
         return pullStream;
+    }
+
+    static async Task<ClientWebSocket> ConnectDedicatedFileSocketAsync(Uri fileUri, Uri fallbackUri, CancellationToken ct)
+    {
+        static ClientWebSocket CreateConfiguredSocket()
+        {
+            var ws = new ClientWebSocket();
+            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+            ws.Options.SetBuffer(
+                AcessoRemotoProtocol.DedicatedWebSocketBufferSize,
+                AcessoRemotoProtocol.DedicatedWebSocketBufferSize);
+            return ws;
+        }
+
+        if (!fileUri.Equals(fallbackUri))
+        {
+            var primaryWs = CreateConfiguredSocket();
+            try
+            {
+                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                connectCts.CancelAfter(TimeSpan.FromSeconds(6));
+                await primaryWs.ConnectAsync(fileUri, connectCts.Token).ConfigureAwait(false);
+                return primaryWs;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                primaryWs.Dispose();
+                throw;
+            }
+            catch
+            {
+                primaryWs.Dispose();
+            }
+        }
+
+        var fallbackWs = CreateConfiguredSocket();
+        try
+        {
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connectCts.CancelAfter(TimeSpan.FromSeconds(10));
+            await fallbackWs.ConnectAsync(fallbackUri, connectCts.Token).ConfigureAwait(false);
+            return fallbackWs;
+        }
+        catch
+        {
+            fallbackWs.Dispose();
+            throw;
+        }
+    }
+
+    static async Task<int> ReadChunkFullAsync(FileStream fs, byte[] buffer, int maxBytes, CancellationToken ct)
+    {
+        int totalRead = 0;
+        while (totalRead < maxBytes)
+        {
+            int n = await fs.ReadAsync(buffer.AsMemory(totalRead, maxBytes - totalRead), ct).ConfigureAwait(false);
+            if (n <= 0)
+                break;
+            totalRead += n;
+        }
+        return totalRead;
     }
 
     static async Task HandleClipboardFileRequestAsync(
@@ -2178,22 +3718,42 @@ internal static class AcessoRemotoAgentService
             return;
         }
 
-        const int chunkSize = AcessoRemotoProtocol.DefaultFileChunkSize;
         long offset = 0;
+        string effectiveTransferId = string.IsNullOrWhiteSpace(transferId) ? Guid.NewGuid().ToString("N") : transferId;
+        if (IsTransferCancelled(effectiveTransferId))
+            return;
+
+        using var transferCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        ActiveOutgoingTransferCts[effectiveTransferId] = transferCts;
+        var transferToken = transferCts.Token;
+        if (IsTransferCancelled(effectiveTransferId))
+        {
+            ActiveOutgoingTransferCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(effectiveTransferId, transferCts));
+            return;
+        }
+
+        using var transferScope = TransferFlowController.BeginTransfer(effectiveTransferId, flowControlEnabled: _viewerSupportsFileFlowControl);
 
         try
         {
-            using var fs = new FileStream(item.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 64 * 1024, FileOptions.SequentialScan);
+            using var fs = new FileStream(
+                item.FullPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite,
+                bufferSize: AcessoRemotoProtocol.DedicatedFileChunkSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
             long totalSize = fs.Length;
-            byte[] buffer = new byte[chunkSize];
 
             if (totalSize == 0)
             {
+                if (transferToken.IsCancellationRequested || IsTransferCancelled(effectiveTransferId))
+                    return;
                 Volatile.Write(ref _lastFileActivityTick, Environment.TickCount64);
                 await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
                 {
                     Type = AcessoRemotoProtocol.TypeClipboardFileChunk,
-                    TransferId = transferId,
+                    TransferId = effectiveTransferId,
                     FileIndex = fileIndex,
                     Offset = 0,
                     TotalSize = 0,
@@ -2203,50 +3763,144 @@ internal static class AcessoRemotoAgentService
                 return;
             }
 
-            while (!ct.IsCancellationRequested && safeConn.IsOpen)
+            byte[] currentBuf = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DedicatedFileChunkSize);
+            byte[] nextBuf = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DedicatedFileChunkSize);
+            Task<int>? pendingReadTask = null;
+
+            try
             {
-                int read = await fs.ReadAsync(buffer.AsMemory(0, chunkSize), ct).ConfigureAwait(false);
-                bool isLast = read <= 0 || (offset + read) >= totalSize;
-                string b64 = read > 0 ? Convert.ToBase64String(buffer, 0, read) : "";
+                int firstChunkSize = IsFileChannelOpen()
+                    ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                    : AcessoRemotoProtocol.DefaultFileChunkSize;
+                int currentRead = await ReadChunkFullAsync(fs, currentBuf, firstChunkSize, transferToken).ConfigureAwait(false);
 
-                Volatile.Write(ref _lastFileActivityTick, Environment.TickCount64);
-                long sendStart = Stopwatch.GetTimestamp();
-                bool usedFileChannel = await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                while (!transferToken.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId) && safeConn.IsOpen)
                 {
-                    Type = AcessoRemotoProtocol.TypeClipboardFileChunk,
-                    TransferId = transferId,
-                    FileIndex = fileIndex,
-                    Offset = offset,
-                    TotalSize = totalSize,
-                    ChunkB64 = b64,
-                    IsLast = isLast
-                }, ct).ConfigureAwait(false);
-                double sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
+                    bool isLast = currentRead <= 0 || (offset + currentRead) >= totalSize;
+                    long effectiveTotalSize = currentRead <= 0 ? offset : totalSize;
 
-                offset += Math.Max(0, read);
-                if (isLast)
-                    break;
+                    if (offset > 0 && currentRead > 0)
+                    {
+                        bool hasFileChannel = IsFileChannelOpen();
+                        int windowChunkSize = hasFileChannel
+                            ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                            : AcessoRemotoProtocol.DefaultFileChunkSize;
+                        _ = await TransferFlowController.WaitForWindowSlotAsync(
+                            effectiveTransferId,
+                            offset,
+                            hasFileChannel,
+                            transferToken,
+                            windowChunkSize).ConfigureAwait(false);
 
-                int paceMs = usedFileChannel
-                    ? (sendMs > 12 ? Math.Clamp((int)(sendMs * 2 / 3), 8, 45) : 6)
-                    : Math.Clamp(Math.Max(14, (int)sendMs), 14, 60);
-                await Task.Delay(paceMs, ct).ConfigureAwait(false);
+                        if (TransferFlowController.IsTransferClosedOrTimedOut(effectiveTransferId) ||
+                            transferToken.IsCancellationRequested ||
+                            IsTransferCancelled(effectiveTransferId))
+                            break;
+                    }
+
+                    // Double-buffering: pré-lê o próximo pedaço enquanto o atual viaja na rede.
+                    if (!isLast)
+                    {
+                        int nextChunkSize = IsFileChannelOpen()
+                            ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                            : AcessoRemotoProtocol.DefaultFileChunkSize;
+                        pendingReadTask = ReadChunkFullAsync(fs, nextBuf, nextChunkSize, transferToken);
+                    }
+
+                    if (transferToken.IsCancellationRequested || IsTransferCancelled(effectiveTransferId))
+                        break;
+
+                    Volatile.Write(ref _lastFileActivityTick, Environment.TickCount64);
+                    long sendStart = Stopwatch.GetTimestamp();
+                    bool usedFileChannel;
+                    if (_viewerSupportsBinaryFiles)
+                    {
+                        var (pktBuf, pktLen) = AcessoRemotoProtocol.RentAndBuildBinaryFileChunkPacket(
+                            AcessoRemotoProtocol.FileSubTypeClipboard,
+                            isLast,
+                            suppressList: false,
+                            autoExtract: false,
+                            offset,
+                            effectiveTotalSize,
+                            fileIndex,
+                            effectiveTransferId,
+                            null,
+                            currentRead > 0 ? currentBuf.AsSpan(0, currentRead) : ReadOnlySpan<byte>.Empty);
+                        try
+                        {
+                            // Usa o token de sessão (ct) no SendAsync para cancelar a transferência sem abortar o WebSocket
+                            usedFileChannel = await WriteFileOrFallbackBinaryAsync(safeConn, new ReadOnlyMemory<byte>(pktBuf, 0, pktLen), ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(pktBuf);
+                        }
+                    }
+                    else
+                    {
+                        string b64 = currentRead > 0 ? Convert.ToBase64String(currentBuf, 0, currentRead) : "";
+                        usedFileChannel = await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                        {
+                            Type = AcessoRemotoProtocol.TypeClipboardFileChunk,
+                            TransferId = effectiveTransferId,
+                            FileIndex = fileIndex,
+                            Offset = offset,
+                            TotalSize = effectiveTotalSize,
+                            ChunkB64 = b64,
+                            IsLast = isLast
+                        }, ct).ConfigureAwait(false);
+                    }
+                    double sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
+
+                    offset += Math.Max(0, currentRead);
+                    TransferFlowController.OnChunkSent(effectiveTransferId, offset);
+                    if (isLast)
+                        break;
+
+                    int paceMs = TransferFlowController.ComputeNextChunkDelayMs(usedFileChannel, sendMs);
+                    if (paceMs > 0)
+                        await Task.Delay(paceMs, transferToken).ConfigureAwait(false);
+
+                    currentRead = await pendingReadTask!.ConfigureAwait(false);
+                    pendingReadTask = null;
+                    (currentBuf, nextBuf) = (nextBuf, currentBuf);
+                }
             }
+            finally
+            {
+                if (pendingReadTask is not null)
+                {
+                    try { await pendingReadTask.ConfigureAwait(false); } catch { }
+                }
+                ArrayPool<byte>.Shared.Return(currentBuf);
+                ArrayPool<byte>.Shared.Return(nextBuf);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Transferência cancelada pelo técnico ou sessão encerrada
         }
         catch (Exception ex)
         {
-            try
+            if (!transferToken.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId))
             {
-                await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                try
                 {
-                    Type = AcessoRemotoProtocol.TypeClipboardFileChunk,
-                    TransferId = transferId,
-                    FileIndex = fileIndex,
-                    Message = ex.Message,
-                    IsLast = true
-                }, ct).ConfigureAwait(false);
+                    await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                    {
+                        Type = AcessoRemotoProtocol.TypeClipboardFileChunk,
+                        TransferId = effectiveTransferId,
+                        FileIndex = fileIndex,
+                        Message = ex.Message,
+                        IsLast = true
+                    }, ct).ConfigureAwait(false);
+                }
+                catch { }
             }
-            catch { }
+        }
+        finally
+        {
+            ActiveOutgoingTransferCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(effectiveTransferId, transferCts));
         }
     }
 
@@ -2260,8 +3914,21 @@ internal static class AcessoRemotoAgentService
         string resolvedRemotePath = AcessoRemotoFileSystem.ResolvePath(remotePath);
         string actualFilePath = resolvedRemotePath;
         string fileName = Path.GetFileName(resolvedRemotePath.TrimEnd('\\', '/'));
-        const int chunkSize = AcessoRemotoProtocol.DefaultFileChunkSize;
         long offset = 0;
+        string effectiveTransferId = string.IsNullOrWhiteSpace(transferId) ? Guid.NewGuid().ToString("N") : transferId;
+        if (IsTransferCancelled(effectiveTransferId))
+            return;
+
+        using var transferCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        ActiveOutgoingTransferCts[effectiveTransferId] = transferCts;
+        var transferToken = transferCts.Token;
+        if (IsTransferCancelled(effectiveTransferId))
+        {
+            ActiveOutgoingTransferCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(effectiveTransferId, transferCts));
+            return;
+        }
+
+        using var transferScope = TransferFlowController.BeginTransfer(effectiveTransferId, flowControlEnabled: _viewerSupportsFileFlowControl);
 
         try
         {
@@ -2273,23 +3940,32 @@ internal static class AcessoRemotoAgentService
                 System.IO.Compression.ZipFile.CreateFromDirectory(resolvedRemotePath, tempZipToCleanup, System.IO.Compression.CompressionLevel.Fastest, includeBaseDirectory: true);
                 actualFilePath = tempZipToCleanup;
                 fileName = zipName;
+                if (transferToken.IsCancellationRequested || IsTransferCancelled(effectiveTransferId))
+                    return;
             }
             else if (!File.Exists(resolvedRemotePath))
             {
                 throw new FileNotFoundException($"Arquivo ou pasta não encontrada: {resolvedRemotePath}");
             }
 
-            using var fs = new FileStream(actualFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 64 * 1024, FileOptions.SequentialScan);
+            using var fs = new FileStream(
+                actualFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite,
+                bufferSize: AcessoRemotoProtocol.DedicatedFileChunkSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
             long totalSize = fs.Length;
-            byte[] buffer = new byte[chunkSize];
 
             if (totalSize == 0)
             {
+                if (transferToken.IsCancellationRequested || IsTransferCancelled(effectiveTransferId))
+                    return;
                 Volatile.Write(ref _lastFileActivityTick, Environment.TickCount64);
                 await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
                 {
                     Type = AcessoRemotoProtocol.TypeFsDownloadChunk,
-                    TransferId = transferId,
+                    TransferId = effectiveTransferId,
                     FileName = fileName,
                     Offset = 0,
                     TotalSize = 0,
@@ -2299,87 +3975,254 @@ internal static class AcessoRemotoAgentService
                 return;
             }
 
-            while (!ct.IsCancellationRequested && safeConn.IsOpen)
+            byte[] currentBuf = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DedicatedFileChunkSize);
+            byte[] nextBuf = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DedicatedFileChunkSize);
+            Task<int>? pendingReadTask = null;
+
+            try
             {
-                int read;
+                int firstChunkSize = IsFileChannelOpen()
+                    ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                    : AcessoRemotoProtocol.DefaultFileChunkSize;
+                int currentRead;
                 try
                 {
-                    read = await fs.ReadAsync(buffer.AsMemory(0, chunkSize), ct).ConfigureAwait(false);
+                    currentRead = await ReadChunkFullAsync(fs, currentBuf, firstChunkSize, transferToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
                 }
                 catch (Exception ex)
                 {
+                    if (!transferToken.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId))
+                    {
+                        try
+                        {
+                            await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                            {
+                                Type = AcessoRemotoProtocol.TypeFsDownloadChunk,
+                                TransferId = effectiveTransferId,
+                                Message = ex.Message,
+                                IsLast = true,
+                            }, ct).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+
+                while (!transferToken.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId) && safeConn.IsOpen)
+                {
+                    bool isLast = currentRead <= 0 || (offset + currentRead) >= totalSize;
+                    long effectiveTotalSize = currentRead <= 0 ? offset : totalSize;
+
+                    if (offset > 0 && currentRead > 0)
+                    {
+                        bool hasFileChannel = IsFileChannelOpen();
+                        int windowChunkSize = hasFileChannel
+                            ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                            : AcessoRemotoProtocol.DefaultFileChunkSize;
+                        _ = await TransferFlowController.WaitForWindowSlotAsync(
+                            effectiveTransferId,
+                            offset,
+                            hasFileChannel,
+                            transferToken,
+                            windowChunkSize).ConfigureAwait(false);
+
+                        if (TransferFlowController.IsTransferClosedOrTimedOut(effectiveTransferId) ||
+                            transferToken.IsCancellationRequested ||
+                            IsTransferCancelled(effectiveTransferId))
+                            return;
+                    }
+
+                    // Double-buffering: inicia leitura do próximo bloco em paralelo com o envio na rede.
+                    if (!isLast)
+                    {
+                        int nextChunkSize = IsFileChannelOpen()
+                            ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                            : AcessoRemotoProtocol.DefaultFileChunkSize;
+                        pendingReadTask = ReadChunkFullAsync(fs, nextBuf, nextChunkSize, transferToken);
+                    }
+
+                    if (transferToken.IsCancellationRequested || IsTransferCancelled(effectiveTransferId))
+                        return;
+
+                    bool usedFileChannel;
+                    double sendMs;
                     try
                     {
-                        await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                        Volatile.Write(ref _lastFileActivityTick, Environment.TickCount64);
+                        long sendStart = Stopwatch.GetTimestamp();
+                        if (_viewerSupportsBinaryFiles)
                         {
-                            Type = AcessoRemotoProtocol.TypeFsDownloadChunk,
-                            TransferId = transferId,
-                            Message = ex.Message,
-                            IsLast = true,
-                        }, ct).ConfigureAwait(false);
+                            var (pktBuf, pktLen) = AcessoRemotoProtocol.RentAndBuildBinaryFileChunkPacket(
+                                AcessoRemotoProtocol.FileSubTypeDownload,
+                                isLast,
+                                suppressList: false,
+                                autoExtract: false,
+                                offset,
+                                effectiveTotalSize,
+                                -1,
+                                effectiveTransferId,
+                                fileName,
+                                currentRead > 0 ? currentBuf.AsSpan(0, currentRead) : ReadOnlySpan<byte>.Empty);
+                            try
+                            {
+                                // Usa o token de sessão (ct) no SendAsync para cancelar a transferência sem abortar o WebSocket
+                                usedFileChannel = await WriteFileOrFallbackBinaryAsync(safeConn, new ReadOnlyMemory<byte>(pktBuf, 0, pktLen), ct).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(pktBuf);
+                            }
+                        }
+                        else
+                        {
+                            string b64 = currentRead > 0 ? Convert.ToBase64String(currentBuf, 0, currentRead) : "";
+                            usedFileChannel = await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                            {
+                                Type = AcessoRemotoProtocol.TypeFsDownloadChunk,
+                                TransferId = effectiveTransferId,
+                                FileName = fileName,
+                                Offset = offset,
+                                TotalSize = effectiveTotalSize,
+                                ChunkB64 = b64,
+                                IsLast = isLast,
+                            }, ct).ConfigureAwait(false);
+                        }
+                        sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
                     }
                     catch
                     {
-                        // Ignorado
+                        return;
                     }
-                    return;
-                }
 
-                bool isLast = read <= 0 || (offset + read) >= totalSize;
-                string b64 = read > 0 ? Convert.ToBase64String(buffer, 0, read) : "";
-                bool usedFileChannel;
-                double sendMs;
-                try
-                {
-                    Volatile.Write(ref _lastFileActivityTick, Environment.TickCount64);
-                    long sendStart = Stopwatch.GetTimestamp();
-                    usedFileChannel = await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                    offset += Math.Max(0, currentRead);
+                    TransferFlowController.OnChunkSent(effectiveTransferId, offset);
+                    if (isLast)
+                        return;
+
+                    int paceMs = TransferFlowController.ComputeNextChunkDelayMs(usedFileChannel, sendMs);
+                    if (paceMs > 0)
+                        await Task.Delay(paceMs, transferToken).ConfigureAwait(false);
+
+                    try
                     {
-                        Type = AcessoRemotoProtocol.TypeFsDownloadChunk,
-                        TransferId = transferId,
-                        FileName = fileName,
-                        Offset = offset,
-                        TotalSize = totalSize,
-                        ChunkB64 = b64,
-                        IsLast = isLast,
-                    }, ct).ConfigureAwait(false);
-                    sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
-                }
-                catch
-                {
-                    return;
-                }
+                        currentRead = await pendingReadTask!.ConfigureAwait(false);
+                        pendingReadTask = null;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        pendingReadTask = null;
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        pendingReadTask = null;
+                        if (!transferToken.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId))
+                        {
+                            try
+                            {
+                                await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                                {
+                                    Type = AcessoRemotoProtocol.TypeFsDownloadChunk,
+                                    TransferId = effectiveTransferId,
+                                    Message = ex.Message,
+                                    IsLast = true,
+                                }, ct).ConfigureAwait(false);
+                            }
+                            catch { }
+                        }
+                        return;
+                    }
 
-                offset += Math.Max(0, read);
-                if (isLast)
-                    return;
-
-                int paceMs = usedFileChannel
-                    ? (sendMs > 12 ? Math.Clamp((int)(sendMs * 2 / 3), 8, 45) : 6)
-                    : Math.Clamp(Math.Max(14, (int)sendMs), 14, 60);
-                await Task.Delay(paceMs, ct).ConfigureAwait(false);
+                    (currentBuf, nextBuf) = (nextBuf, currentBuf);
+                }
             }
+            finally
+            {
+                if (pendingReadTask is not null)
+                {
+                    try { await pendingReadTask.ConfigureAwait(false); } catch { }
+                }
+                ArrayPool<byte>.Shared.Return(currentBuf);
+                ArrayPool<byte>.Shared.Return(nextBuf);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Transferência cancelada pelo técnico ou sessão encerrada
         }
         catch (Exception ex)
         {
-            try
+            if (!transferToken.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId))
             {
-                await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                try
                 {
-                    Type = AcessoRemotoProtocol.TypeFsDownloadChunk,
-                    TransferId = transferId,
-                    Message = ex.Message,
-                    IsLast = true,
-                }, ct).ConfigureAwait(false);
+                    await WriteFileOrFallbackJsonAsync(safeConn, new AcessoRemotoMessage
+                    {
+                        Type = AcessoRemotoProtocol.TypeFsDownloadChunk,
+                        TransferId = effectiveTransferId,
+                        Message = ex.Message,
+                        IsLast = true,
+                    }, ct).ConfigureAwait(false);
+                }
+                catch { }
             }
-            catch { }
         }
         finally
         {
+            ActiveOutgoingTransferCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(effectiveTransferId, transferCts));
             if (tempZipToCleanup != null)
             {
                 try { if (File.Exists(tempZipToCleanup)) File.Delete(tempZipToCleanup); } catch { }
             }
+        }
+    }
+
+    internal static async Task RunAgentSessionForTestAsync(
+        ClientWebSocket hostWs,
+        string assignedId,
+        string unattendedPassword,
+        CancellationToken ct)
+    {
+        using var safeConn = new SafeWebSocketConnection(hostWs);
+        using var capturer = new AcessoRemotoScreenCapturer(0, _quality);
+        _currentCapturer = capturer;
+
+        lock (SyncRoot)
+        {
+            _serverUrl = "";
+            _assignedId = assignedId;
+            _requestedId = assignedId;
+            _unattendedPassword = unattendedPassword;
+            _password = unattendedPassword;
+            _isSessionActive = false;
+            _isInputBlocked = false;
+            _activeConnection = safeConn;
+            _monitors = capturer.RefreshMonitors();
+        }
+
+        try
+        {
+            await HandleActiveAgentAsync(safeConn, capturer, 15, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (SyncRoot)
+            {
+                if (ReferenceEquals(_activeConnection, safeConn))
+                    _activeConnection = null;
+                _isSessionActive = false;
+                _isInputBlocked = false;
+                _connectedTechnicianName = null;
+                _connectedTechnicianAvatar = null;
+                _sessionStartTime = null;
+            }
+            _currentCapturer = null;
+            AcessoRemotoInputHandler.BlockUserInput(false);
+            await safeConn.CloseQuietlyAsync().ConfigureAwait(false);
         }
     }
 
@@ -2400,14 +4243,17 @@ internal static class AcessoRemotoAgentService
     {
         readonly ClientWebSocket _ws;
         readonly SemaphoreSlim _writeLock = new(1, 1);
-        readonly byte[] _readBuffer = new byte[64 * 1024];
-        readonly MemoryStream _readStream = new(64 * 1024);
+        readonly byte[] _readBuffer;
+        readonly MemoryStream _readStream;
         int _pendingHighPriorityWrites;
         byte[]? _latestCursorPacket;
 
-        public SafeWebSocketConnection(ClientWebSocket ws)
+        public SafeWebSocketConnection(ClientWebSocket ws, int readBufferSize = 68 * 1024)
         {
             _ws = ws;
+            int safeSize = Math.Max(16 * 1024, readBufferSize);
+            _readBuffer = new byte[safeSize];
+            _readStream = new MemoryStream(safeSize);
         }
 
         public bool IsOpen => _ws.State == WebSocketState.Open;
@@ -2463,7 +4309,7 @@ internal static class AcessoRemotoAgentService
             }
         }
 
-        public async Task WriteBinaryAsync(byte[] data, CancellationToken ct)
+        public async Task WriteBinaryAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
         {
             Interlocked.Increment(ref _pendingHighPriorityWrites);
             try
@@ -2475,7 +4321,7 @@ internal static class AcessoRemotoAgentService
                     if (_ws.State == WebSocketState.Open)
                     {
                         await _ws.SendAsync(
-                            new ArraySegment<byte>(data),
+                            data,
                             WebSocketMessageType.Binary,
                             endOfMessage: true,
                             ct).ConfigureAwait(false);
@@ -2493,9 +4339,15 @@ internal static class AcessoRemotoAgentService
             }
         }
 
-        public async Task WriteJsonAsync(AcessoRemotoMessage message, CancellationToken ct)
+        public async Task WriteLowPriorityBinaryAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
         {
-            var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(message);
+            int yields = 0;
+            while (Volatile.Read(ref _pendingHighPriorityWrites) > 0 && yields < 12 && !ct.IsCancellationRequested)
+            {
+                await Task.Delay(4, ct).ConfigureAwait(false);
+                yields++;
+            }
+
             await _writeLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
@@ -2503,8 +4355,8 @@ internal static class AcessoRemotoAgentService
                 if (_ws.State == WebSocketState.Open)
                 {
                     await _ws.SendAsync(
-                        new ArraySegment<byte>(jsonBytes),
-                        WebSocketMessageType.Text,
+                        data,
+                        WebSocketMessageType.Binary,
                         endOfMessage: true,
                         ct).ConfigureAwait(false);
                 }
@@ -2513,6 +4365,37 @@ internal static class AcessoRemotoAgentService
             finally
             {
                 _writeLock.Release();
+            }
+        }
+
+        public async Task WriteJsonAsync(AcessoRemotoMessage message, CancellationToken ct)
+        {
+            var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(message);
+            Interlocked.Increment(ref _pendingHighPriorityWrites);
+            try
+            {
+                await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await FlushPendingCursorUnderLockAsync(ct).ConfigureAwait(false);
+                    if (_ws.State == WebSocketState.Open)
+                    {
+                        await _ws.SendAsync(
+                            new ArraySegment<byte>(jsonBytes),
+                            WebSocketMessageType.Text,
+                            endOfMessage: true,
+                            ct).ConfigureAwait(false);
+                    }
+                    await FlushPendingCursorUnderLockAsync(ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeLock.Release();
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _pendingHighPriorityWrites);
             }
         }
 
@@ -2543,6 +4426,43 @@ internal static class AcessoRemotoAgentService
             finally
             {
                 _writeLock.Release();
+            }
+        }
+
+        public async Task<(WebSocketMessageType MessageType, ReadOnlyMemory<byte> Data)> ReadFullMessageMemoryAsync(CancellationToken ct)
+        {
+            var firstResult = await _ws.ReceiveAsync(new ArraySegment<byte>(_readBuffer), ct).ConfigureAwait(false);
+            if (firstResult.MessageType == WebSocketMessageType.Close)
+                return (WebSocketMessageType.Close, ReadOnlyMemory<byte>.Empty);
+
+            if (firstResult.EndOfMessage)
+            {
+                if (firstResult.Count <= 0)
+                    return (firstResult.MessageType, ReadOnlyMemory<byte>.Empty);
+
+                return (firstResult.MessageType, new ReadOnlyMemory<byte>(_readBuffer, 0, firstResult.Count));
+            }
+
+            _readStream.Position = 0;
+            _readStream.SetLength(0);
+            if (firstResult.Count > 0)
+                _readStream.Write(_readBuffer, 0, firstResult.Count);
+
+            while (true)
+            {
+                var result = await _ws.ReceiveAsync(new ArraySegment<byte>(_readBuffer), ct).ConfigureAwait(false);
+                if (result.MessageType == WebSocketMessageType.Close)
+                    return (WebSocketMessageType.Close, ReadOnlyMemory<byte>.Empty);
+
+                if (result.Count > 0)
+                    _readStream.Write(_readBuffer, 0, result.Count);
+
+                if (result.EndOfMessage)
+                {
+                    if (_readStream.TryGetBuffer(out var seg))
+                        return (result.MessageType, seg.AsMemory());
+                    return (result.MessageType, _readStream.ToArray());
+                }
             }
         }
 

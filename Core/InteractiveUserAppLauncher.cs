@@ -128,6 +128,45 @@ public static class InteractiveUserAppLauncher
         }
     }
 
+    public static bool HasActiveInteractiveUserSession() =>
+        OperatingSystem.IsWindows() && TryGetInteractiveSessionId() is not null;
+
+    public static bool HasActiveInteractiveUserSessionWithShell() =>
+        OperatingSystem.IsWindows()
+        && TryGetInteractiveSessionId() is uint sid
+        && HasLoggedOnUserWithShellInSession(sid);
+
+    public static bool HasLoggedOnUserWithShellInSession(uint sessionId)
+    {
+        if (!OperatingSystem.IsWindows() || sessionId is 0 or 0xFFFFFFFF)
+            return false;
+
+        try
+        {
+            if (!WTSQueryUserToken(sessionId, out var testToken))
+                return false;
+
+            CloseHandle(testToken);
+
+            foreach (var p in Process.GetProcessesByName("explorer"))
+            {
+                try
+                {
+                    if (!p.HasExited && (uint)p.SessionId == sessionId)
+                        return true;
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
     static uint? TryGetInteractiveSessionId()
     {
         // 1. Enumera sessões interativas com utilizador logado (suporta tanto RDP quanto consola local)

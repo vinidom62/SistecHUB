@@ -49,8 +49,14 @@ public sealed class AberturaChamadoView : UserControl
         };
         _wpfView.CancelarClicked += (_, _) => CancelarClicado?.Invoke(this, EventArgs.Empty);
         _wpfView.SolicitarChamadoClicked += (_, _) => SolicitarChamadoClicado?.Invoke(this, EventArgs.Empty);
+        _wpfView.SalvarContatoChanged += (_, _) => PersistirContatoSalvo();
+        _wpfView.ContatoLostFocus += (_, _) =>
+        {
+            if (_wpfView.SalvarContato)
+                PersistirContatoSalvo();
+        };
 
-        PreencherRemotoIdPadrao();
+        CarregarContatoSalvo();
 
         var host = new ElementHost
         {
@@ -277,6 +283,41 @@ public sealed class AberturaChamadoView : UserControl
         }
     }
 
+    void CarregarContatoSalvo()
+    {
+        try
+        {
+            var settings = AppSettingsStore.Load();
+            _wpfView.SalvarContato = settings.SalvarContatoChamado;
+            if (settings.SalvarContatoChamado)
+            {
+                _wpfView.Whatsapp = settings.ChamadoContatoWhatsapp;
+                _wpfView.NomeContato = settings.ChamadoContatoNome;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppDebugLog.Warn("AberturaChamado", "Não foi possível carregar contato salvo: " + ex.Message);
+        }
+    }
+
+    internal void PersistirContatoSalvo()
+    {
+        try
+        {
+            var settings = AppSettingsStore.Load();
+            var salvar = _wpfView.SalvarContato;
+            settings.SalvarContatoChamado = salvar;
+            settings.ChamadoContatoWhatsapp = salvar ? _wpfView.Whatsapp : "";
+            settings.ChamadoContatoNome = salvar ? _wpfView.NomeContato : "";
+            AppSettingsStore.Save(settings);
+        }
+        catch (Exception ex)
+        {
+            AppDebugLog.Warn("AberturaChamado", "Não foi possível salvar contato: " + ex.Message);
+        }
+    }
+
     void PreencherRemotoIdPadrao()
     {
         try
@@ -292,12 +333,9 @@ public sealed class AberturaChamadoView : UserControl
                 id = AppSettingsStore.EnsureRemotoId(settings);
             }
 
-            var formatted = !string.IsNullOrWhiteSpace(snap.FormattedId) && !snap.FormattedId.Contains("---")
-                ? snap.FormattedId
-                : AcessoRemotoAgentService.FormatId(id);
-
-            if (!string.IsNullOrWhiteSpace(formatted) && !formatted.Contains("---"))
-                _wpfView.RemotoId = formatted;
+            var digitsOnly = new string((id ?? "").Where(char.IsDigit).ToArray());
+            if (!string.IsNullOrWhiteSpace(digitsOnly))
+                _wpfView.RemotoId = digitsOnly;
         }
         catch (Exception ex)
         {

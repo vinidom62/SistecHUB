@@ -15,13 +15,20 @@ internal static class FileSystemAclHelper
                 dir.Create();
 
             var security = dir.GetAccessControl();
-            var rule = new FileSystemAccessRule(
+            var authUsersRule = new FileSystemAccessRule(
                 new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
                 FileSystemRights.Modify | FileSystemRights.Read | FileSystemRights.Write,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                 PropagationFlags.None,
                 AccessControlType.Allow);
-            security.ModifyAccessRule(AccessControlModification.Add, rule, out _);
+            var usersRule = new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                FileSystemRights.Modify | FileSystemRights.Read | FileSystemRights.Write,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow);
+            security.ModifyAccessRule(AccessControlModification.Add, authUsersRule, out _);
+            security.ModifyAccessRule(AccessControlModification.Add, usersRule, out _);
             dir.SetAccessControl(security);
         }
         catch

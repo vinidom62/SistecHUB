@@ -57,6 +57,7 @@ internal static class AcessoRemotoClientPriorityMonitor
 
     private static int _lastPhysicalX = -9999;
     private static int _lastPhysicalY = -9999;
+    private static bool _hasPhysicalBaseline;
 
     public static event Action<bool>? PriorityChanged;
     public static event Action<int, int>? ClientPhysicalActivityOccurred;
@@ -129,6 +130,7 @@ internal static class AcessoRemotoClientPriorityMonitor
                 return;
 
             _isClientActive = false;
+            _hasPhysicalBaseline = false;
             _debounceTimer?.Dispose();
             _debounceTimer = new System.Threading.Timer(OnDebounceTimerElapsed, null, Timeout.Infinite, Timeout.Infinite);
 
@@ -174,13 +176,14 @@ internal static class AcessoRemotoClientPriorityMonitor
     /// </summary>
     public static void NotifyRemoteCursorMoved(int x, int y)
     {
-        _lastRemoteCursorX = x;
-        _lastRemoteCursorY = y;
-        _lastRemoteCursorTick = Environment.TickCount64;
+        Volatile.Write(ref _lastRemoteCursorX, x);
+        Volatile.Write(ref _lastRemoteCursorY, y);
+        Volatile.Write(ref _lastRemoteCursorTick, Environment.TickCount64);
     }
 
     private static void HookThreadLoop()
     {
+        AcessoRemotoScreenCapturer.AttachToInteractiveDesktop();
         _hookThreadId = GetCurrentThreadId();
 
         _mouseProcDelegate = MouseHookCallback;
@@ -189,6 +192,13 @@ internal static class AcessoRemotoClientPriorityMonitor
         using var curProcess = Process.GetCurrentProcess();
         using var curModule = curProcess.MainModule;
         nint hMod = curModule != null ? GetModuleHandle(curModule.ModuleName) : IntPtr.Zero;
+
+        if (GetCursorPos(out var initialPt))
+        {
+            _lastPhysicalX = initialPt.X;
+            _lastPhysicalY = initialPt.Y;
+            _hasPhysicalBaseline = true;
+        }
 
         _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProcDelegate, hMod, 0);
         _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProcDelegate, hMod, 0);
@@ -236,19 +246,42 @@ internal static class AcessoRemotoClientPriorityMonitor
             var data = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
 
             bool isInjected = (data.flags & LLMHF_INJECTED) != 0 || data.dwExtraInfo == RemoteInputMarker;
+            int msg = (int)wParam;
 
-            if (!isInjected)
+            if (isInjected)
             {
-                int msg = (int)wParam;
+                if (msg == WM_MOUSEMOVE)
+                {
+                    _lastPhysicalX = data.pt.X;
+                    _lastPhysicalY = data.pt.Y;
+                    _hasPhysicalBaseline = true;
+                }
+            }
+            else
+            {
                 if (msg == WM_MOUSEMOVE)
                 {
                     // Verifica se o movimento foi gerado pelo SetCursorPos/SendMouse remoto recente
-                    long tickDiff = Environment.TickCount64 - _lastRemoteCursorTick;
+                    long tickDiff = Environment.TickCount64 - Volatile.Read(ref _lastRemoteCursorTick);
+                    int remoteX = Volatile.Read(ref _lastRemoteCursorX);
+                    int remoteY = Volatile.Read(ref _lastRemoteCursorY);
                     bool isRemoteSetPos = tickDiff < 250 &&
-                                          Math.Abs(data.pt.X - _lastRemoteCursorX) <= 4 &&
-                                          Math.Abs(data.pt.Y - _lastRemoteCursorY) <= 4;
+                                          Math.Abs(data.pt.X - remoteX) <= 4 &&
+                                          Math.Abs(data.pt.Y - remoteY) <= 4;
 
-                    if (!isRemoteSetPos)
+                    if (isRemoteSetPos)
+                    {
+                        _lastPhysicalX = data.pt.X;
+                        _lastPhysicalY = data.pt.Y;
+                        _hasPhysicalBaseline = true;
+                    }
+                    else if (!_hasPhysicalBaseline)
+                    {
+                        _lastPhysicalX = data.pt.X;
+                        _lastPhysicalY = data.pt.Y;
+                        _hasPhysicalBaseline = true;
+                    }
+                    else
                     {
                         // Filtro de jitter: ignora vibrações microscópicas do sensor do mouse (< 3 pixels)
                         int dx = Math.Abs(data.pt.X - _lastPhysicalX);
@@ -267,6 +300,9 @@ internal static class AcessoRemotoClientPriorityMonitor
                                 WM_MBUTTONDOWN or WM_MBUTTONUP or
                                 WM_MOUSEWHEEL or WM_MOUSEHWHEEL)
                 {
+                    _lastPhysicalX = data.pt.X;
+                    _lastPhysicalY = data.pt.Y;
+                    _hasPhysicalBaseline = true;
                     RecordClientPhysicalActivity();
                 }
             }
@@ -430,6 +466,10 @@ internal static class AcessoRemotoClientPriorityMonitor
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PostThreadMessage(uint idThread, uint msg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out POINT lpPoint);
 
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();

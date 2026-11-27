@@ -78,6 +78,15 @@ public static class PostUpdateAppReopen
             return;
         }
 
+        if (!InteractiveUserAppLauncher.HasActiveInteractiveUserSession())
+        {
+            UpdateActivityLog.Info(
+                "Update",
+                "Atualização concluída sem sessão de utilizador ativa (ecrã de login) — o SistecHub iniciará automaticamente no login e o agente de sistema já está ativo.");
+            MarkReopenCompleted(version);
+            return;
+        }
+
         // Aguarda 10 segundos para dar tempo ao watcher de sessão do utilizador finalizar a tela de progresso e iniciar o processo
         try
         {

@@ -72,6 +72,11 @@ internal static class InventarioMachineRegistration
                     settings.RemotoId = accessInfo.RemotoId;
                     changed = true;
                 }
+                if (!string.IsNullOrWhiteSpace(accessInfo.HostToken) && accessInfo.HostToken != settings.RemotoHostToken)
+                {
+                    settings.RemotoHostToken = accessInfo.HostToken;
+                    changed = true;
+                }
                 var effectivePwd = accessInfo.UnattendedEnabled ? accessInfo.UnattendedPassword : "";
                 if (effectivePwd != settings.RemotoUnattendedPassword)
                 {

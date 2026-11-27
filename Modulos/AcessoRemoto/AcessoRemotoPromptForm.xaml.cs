@@ -40,6 +40,30 @@ public sealed partial class AcessoRemotoPromptForm : Window
             _pendingTechnicianAvatar = !string.IsNullOrWhiteSpace(avatarBase64OrPath) ? avatarBase64OrPath : null;
         }
 
+        // Em modo --remoto-system-helper (LocalSystem antes do login ou sem UI do utilizador aberta),
+        // não exibe janela interativa como LocalSystem; aguarda autenticação por senha ou timeout.
+        if (AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+        {
+            var waitSeconds = Math.Clamp(timeoutSeconds, 10, 180);
+            var deadline = DateTime.UtcNow.AddSeconds(waitSeconds);
+            while (DateTime.UtcNow < deadline)
+            {
+                lock (SyncLock)
+                {
+                    if (_approvedGeneration >= requestGen)
+                        return true;
+                    if (_requestGeneration != requestGen)
+                        return false;
+                }
+                await Task.Delay(250).ConfigureAwait(false);
+            }
+
+            lock (SyncLock)
+            {
+                return _approvedGeneration >= requestGen;
+            }
+        }
+
         void RunOnUi()
         {
             AcessoRemotoPromptForm? form = null;

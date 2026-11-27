@@ -154,7 +154,7 @@ internal static class SistecHubAppProcess
         }
     }
 
-    static bool IsSystemHelperProcess(Process process)
+    public static bool IsSystemHelperProcess(Process process)
     {
         try
         {

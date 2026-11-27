@@ -7,13 +7,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWindowsForms>true</UseWindowsForms>
     <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <RootNamespace>SistecHub</RootNamespace>
     <AssemblyName>SistecHub</AssemblyName>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>3.0.0</Version>
+    <Version>3.0.1</Version>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
@@ -42,12 +43,21 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SistecHub.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Remove="SistecHub.Service\**" />
     <EmbeddedResource Remove="SistecHub.Service\**" />
     <None Remove="SistecHub.Service\**" />
     <Compile Remove="SistecHub.ServiceSetup\**" />
     <EmbeddedResource Remove="SistecHub.ServiceSetup\**" />
     <None Remove="SistecHub.ServiceSetup\**" />
+    <Compile Remove="SistecHub.Tests\**" />
+    <EmbeddedResource Remove="SistecHub.Tests\**" />
+    <None Remove="SistecHub.Tests\**" />
+    <Page Remove="SistecHub.Tests\**" />
+    <ApplicationDefinition Remove="SistecHub.Tests\**" />
     <Compile Remove="Tempor*/**" />
     <EmbeddedResource Remove="Tempor*/**" />
     <None Remove="Tempor*/**" />

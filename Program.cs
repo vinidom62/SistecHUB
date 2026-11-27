@@ -22,6 +22,7 @@ static class Program
 
         if (args.Any(a => string.Equals(a, "--remoto-system-helper", StringComparison.OrdinalIgnoreCase)))
         {
+            AppDebugLog.InstallGlobalHandlers();
             SistecHub.Modulos.AcessoRemoto.AcessoRemotoSystemHelper.RunServer();
             return;
         }

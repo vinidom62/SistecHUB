@@ -29,12 +29,15 @@ public sealed partial class AberturaChamadoWpfControl : System.Windows.Controls.
     public event EventHandler? CancelarClicked;
     public event EventHandler? SolicitarChamadoClicked;
     public event EventHandler? AnyDeskTextChangedByUser;
+    public event EventHandler? SalvarContatoChanged;
+    public event EventHandler? ContatoLostFocus;
+
+    bool _suppressSalvarContatoEvent;
 
     static MediaBrush WhiteBrush => AppThemeManager.CardBg;
     static MediaBrush DisabledFieldBgBrush => AppThemeManager.StrongBg;
     static MediaBrush PrimaryTextBrush => AppThemeManager.TextPrimary;
     static MediaBrush MutedTextBrush => AppThemeManager.TextMuted;
-    static MediaBrush IndigoBrush => AppThemeManager.IndigoText;
     static MediaBrush PastelRedBgBrush => AppThemeManager.DangerSoftBg;
     static MediaBrush PastelRedActiveBgBrush => AppThemeManager.DangerHoverBg;
 
@@ -65,11 +68,57 @@ public sealed partial class AberturaChamadoWpfControl : System.Windows.Controls.
         }
     }
 
-    public string Whatsapp =>
-        Dispatcher.CheckAccess() ? (TxtWhatsapp.Text ?? "").Trim() : Dispatcher.Invoke(() => (TxtWhatsapp.Text ?? "").Trim());
+    public string Whatsapp
+    {
+        get => Dispatcher.CheckAccess() ? (TxtWhatsapp.Text ?? "").Trim() : Dispatcher.Invoke(() => (TxtWhatsapp.Text ?? "").Trim());
+        set
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.Invoke(() => Whatsapp = value);
+                return;
+            }
+            TxtWhatsapp.Text = FiltrarSomenteDigitos(value);
+        }
+    }
 
-    public string NomeContato =>
-        Dispatcher.CheckAccess() ? (TxtNomeContato.Text ?? "").Trim() : Dispatcher.Invoke(() => (TxtNomeContato.Text ?? "").Trim());
+    public string NomeContato
+    {
+        get => Dispatcher.CheckAccess() ? (TxtNomeContato.Text ?? "").Trim() : Dispatcher.Invoke(() => (TxtNomeContato.Text ?? "").Trim());
+        set
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.Invoke(() => NomeContato = value);
+                return;
+            }
+            TxtNomeContato.Text = FiltrarSomenteLetras(value);
+        }
+    }
+
+    public bool SalvarContato
+    {
+        get => Dispatcher.CheckAccess()
+            ? ChkSalvarContato.IsChecked == true
+            : Dispatcher.Invoke(() => ChkSalvarContato.IsChecked == true);
+        set
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.Invoke(() => SalvarContato = value);
+                return;
+            }
+            _suppressSalvarContatoEvent = true;
+            try
+            {
+                ChkSalvarContato.IsChecked = value;
+            }
+            finally
+            {
+                _suppressSalvarContatoEvent = false;
+            }
+        }
+    }
 
     public string Observacoes =>
         Dispatcher.CheckAccess() ? (TxtObservacoes.Text ?? "").Trim() : Dispatcher.Invoke(() => (TxtObservacoes.Text ?? "").Trim());
@@ -141,7 +190,7 @@ public sealed partial class AberturaChamadoWpfControl : System.Windows.Controls.
 
         RemotoIdBorder.Background = ativo ? WhiteBrush : DisabledFieldBgBrush;
         TxtRemotoId.IsReadOnly = !ativo;
-        TxtRemotoId.Foreground = ativo ? IndigoBrush : MutedTextBrush;
+        TxtRemotoId.Foreground = ativo ? PrimaryTextBrush : MutedTextBrush;
         TxtRemotoId.Cursor = ativo ? System.Windows.Input.Cursors.IBeam : System.Windows.Input.Cursors.Arrow;
 
         AnyDeskBorder.Background = ativo ? WhiteBrush : DisabledFieldBgBrush;
@@ -263,6 +312,13 @@ public sealed partial class AberturaChamadoWpfControl : System.Windows.Controls.
 
     private void TxtRemotoId_TextChanged(object sender, TextChangedEventArgs e)
     {
+        var filtered = FiltrarSomenteDigitos(TxtRemotoId.Text);
+        if (filtered != TxtRemotoId.Text)
+        {
+            var caret = Math.Min(TxtRemotoId.CaretIndex, filtered.Length);
+            TxtRemotoId.Text = filtered;
+            TxtRemotoId.CaretIndex = caret;
+        }
         HintRemotoId.Visibility = string.IsNullOrEmpty(TxtRemotoId.Text) && !TxtRemotoId.IsReadOnly
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -272,6 +328,15 @@ public sealed partial class AberturaChamadoWpfControl : System.Windows.Controls.
             AnyDeskTextChangedByUser?.Invoke(this, EventArgs.Empty);
         }
     }
+
+    private void ChkSalvarContato_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_suppressSalvarContatoEvent)
+            SalvarContatoChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ContatoField_LostFocus(object sender, RoutedEventArgs e)
+        => ContatoLostFocus?.Invoke(this, EventArgs.Empty);
 
     private void DigitsAndSpaces_PreviewTextInput(object sender, TextCompositionEventArgs e)
     {

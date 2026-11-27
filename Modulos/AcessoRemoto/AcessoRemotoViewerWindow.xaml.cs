@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
@@ -6,6 +7,7 @@ using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -438,6 +440,8 @@ public partial class AcessoRemotoViewerWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        DisposeAudioPlayer();
+        _transferFlowController.ActiveTransferCountChanged -= OnActiveTransferCountChanged;
         UninstallKeyboardHook();
 
         if (_hwnd != IntPtr.Zero && _clipboardListenerAdded)
@@ -624,11 +628,151 @@ public partial class AcessoRemotoViewerWindow : Window
     private string _connectedTargetId = "";
     private string _connectedPassword = "";
     private byte[]? _latestMouseMovePacket;
+    private long _lastMouseMoveDispatchTick;
+    private int _mouseMoveFlushScheduled;
+    private bool _initialFilesLoaded;
 
-    private sealed record PendingVideoFrame(BitmapImage Bitmap, int Width, int Height);
+    private sealed record PendingVideoFrame(BitmapImage? Bitmap, byte[]? RentedBgraBuffer, int Width, int Height);
+    private sealed record DecodedTile(int X, int Y, int Width, int Height, byte[] BgraPixels);
     private PendingVideoFrame? _pendingFrame;
     private int _frameRenderScheduled;
     private long _lastDownloadUiTick;
+
+    private readonly object _rawFrameSlotLock = new();
+    private byte[]? _rawFrameBuffer;
+    private int _rawFrameLength;
+    private readonly Queue<(byte[] Buffer, int Length)> _pendingTilePackets = new();
+    private SemaphoreSlim? _rawFrameSignal;
+    private WriteableBitmap? _tileCanvasBitmap;
+    private int _tileCanvasWidth;
+    private int _tileCanvasHeight;
+
+    private readonly object _mouseMoveLock = new();
+    private float _pendingMouseMoveX;
+    private float _pendingMouseMoveY;
+    private bool _hasPendingMouseMove;
+
+    private volatile bool _hostSupportsTiles;
+    private volatile bool _hostSupportsBinaryFiles;
+    private volatile bool _hostSupportsFileFlowControl;
+    private volatile bool _hostSupportsVideoSettings;
+    private volatile bool _hostSupportsAudio;
+    private volatile bool _hostAudioAvailable = true;
+    private volatile bool _isAudioMuted;
+    private string? _hostAudioStatusMessage;
+    private readonly object _audioPlayerLock = new();
+    private AcessoRemotoAudioPlayer? _audioPlayer;
+    private volatile bool _hasMonitorsListCapabilityInfo;
+    private string? _hostAppliedVideoStatusText;
+    private long _frameGeneration;
+
+    private readonly AcessoRemotoTransferFlowController _transferFlowController = new();
+    internal AcessoRemotoTransferFlowController TransferFlowController => _transferFlowController;
+    private readonly SemaphoreSlim _latencyLoopWakeSignal = new(0, 1);
+    private int _lastObservedActiveTransferCount;
+    private readonly ConcurrentDictionary<string, IDisposable> _viewerClipboardPullScopes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeOutgoingTransferCts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _cancelledTransferIds = new(StringComparer.Ordinal);
+    private CancellationTokenSource? _activeBatchUploadCts;
+    private string? _activeUploadTransferId;
+    private string? _activeUploadRemotePath;
+    private bool _selectedVideoQualityAuto = true;
+    private int _selectedVideoQuality = 80;
+    private int _selectedVideoFps; // 0 = Auto (25 FPS)
+    private long _popupVideoQualityClosedTick;
+    private Channel<(byte[]? RentedBinaryPacket, int BinaryLength, string? ControlJson)>? _mainFallbackFileChannel;
+    private int _mainFallbackQueuedBinaryChunks;
+    private int _mainFallbackQueuedJsonChunks;
+    private const int MaxMainFallbackQueuedBinaryChunks = 64;
+    private int _pendingHighPriorityControlWrites;
+
+    private readonly record struct DownloadChunkWriteItem(
+        long Offset,
+        long TotalSize,
+        bool IsLast,
+        byte[]? RentedBuffer,
+        int Length);
+
+    private sealed class DownloadWriteSession
+    {
+        public readonly string TransferId;
+        public readonly string DestPath;
+        public readonly string PartPath;
+        public readonly FileStream Stream;
+        public readonly Channel<DownloadChunkWriteItem> Channel;
+        public readonly CancellationToken Token;
+        public readonly IDisposable? FlowScope;
+        public Task? WriterTask;
+        public volatile bool CancelledByUser;
+
+        private readonly CancellationTokenSource _cts;
+        private readonly object _ctsLock = new();
+        private bool _ctsDisposed;
+
+        public DownloadWriteSession(string transferId, string destPath, string partPath, FileStream stream, IDisposable? flowScope)
+        {
+            TransferId = transferId;
+            DestPath = destPath;
+            PartPath = partPath;
+            Stream = stream;
+            FlowScope = flowScope;
+            _cts = new CancellationTokenSource();
+            Token = _cts.Token;
+            Channel = System.Threading.Channels.Channel.CreateBounded<DownloadChunkWriteItem>(new BoundedChannelOptions(64)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+        }
+
+        public void Cancel()
+        {
+            lock (_ctsLock)
+            {
+                if (_ctsDisposed)
+                    return;
+                try { _cts.Cancel(); } catch { }
+            }
+        }
+
+        public void DisposeCts()
+        {
+            lock (_ctsLock)
+            {
+                if (_ctsDisposed)
+                    return;
+                _ctsDisposed = true;
+                try { _cts.Cancel(); } catch { }
+                try { _cts.Dispose(); } catch { }
+            }
+        }
+    }
+
+    private DownloadWriteSession? _activeDownloadSession;
+
+    private enum TransferToastVisualMode
+    {
+        None,
+        Uploading,
+        Success,
+        Error
+    }
+
+    private sealed record TransferToastProgressSnapshot(
+        string Title,
+        string FileName,
+        string CounterText,
+        int ClampedPercent,
+        string BytesStr);
+
+    private sealed record DownloadProgressUiSnapshot(int Percent, long DoneBytes, long TotalBytes);
+
+    private TransferToastVisualMode _toastVisualMode = TransferToastVisualMode.None;
+    private TransferToastProgressSnapshot? _pendingToastProgress;
+    private int _toastProgressScheduled;
+    private DownloadProgressUiSnapshot? _pendingDownloadProgressUi;
+    private int _downloadProgressUiScheduled;
 
     private bool _isConnected;
     private int _remoteWidth;
@@ -643,14 +787,90 @@ public partial class AcessoRemotoViewerWindow : Window
     private bool _isInputBlocked;
     private int _unreadChatCount;
     private string _currentRemotePath = "C:\\";
-    private FileStream? _downloadStream;
-    private string _downloadDestPath = "";
-    private string? _activeDownloadTransferId;
     private bool _isSessionAccepted;
+    private bool _wasSessionEverAccepted;
     private bool _hostSupportsAutoExtract;
     private volatile bool _isBatchUploading;
     private int _pendingInputPackets;
+    private int _latencyLoopStarted;
+    private volatile bool _hasReceivedLatencyPong;
+    private volatile bool _hasReceivedBinaryPong;
+    private volatile bool _useJsonLatencyFallback;
+    private long _pongSequence;
     private CancellationTokenSource? _toastHideCts;
+
+    private volatile bool _isReconnectingSession;
+    private volatile bool _sessionEndedByRemoteUser;
+    private volatile bool _isConnectionOverlayTerminal;
+    private CancellationTokenSource? _reconnectCts;
+    private TaskCompletionSource<ReconnectAttemptResult>? _reconnectAttemptTcs;
+    private TaskCompletionSource<bool>? _reconnectPendingConsentTcs;
+
+    internal enum ConnectionOverlayState
+    {
+        Hidden,
+        Reconnecting,
+        ConnectionDropped,
+        EndedByUser
+    }
+
+    private enum ReconnectOutcome
+    {
+        Succeeded,
+        TransientError,
+        AuthFailed,
+        EndedByUser
+    }
+
+    private sealed record ReconnectAttemptResult(ReconnectOutcome Outcome, string? Message = null);
+
+    internal ConnectionOverlayState CurrentConnectionOverlayState { get; private set; } = ConnectionOverlayState.Hidden;
+    internal int MaxReconnectAttempts { get; set; } = 0;
+    internal int ReconnectWindowMs { get; set; } = 60000;
+    internal int ReconnectAttemptIntervalMs { get; set; } = 0;
+    internal int ReconnectConsentTimeoutMs { get; set; } = 46000;
+
+    private static readonly SolidColorBrush LatencyBarInactiveBrush = CreateFrozenBrush("#334155");
+    private static readonly SolidColorBrush LatencyBarIdleBrush = CreateFrozenBrush("#475569");
+    private static readonly SolidColorBrush LatencyExcellentBrush = CreateFrozenBrush("#10B981");
+    private static readonly SolidColorBrush LatencyGoodBrush = CreateFrozenBrush("#22C55E");
+    private static readonly SolidColorBrush LatencyModerateBrush = CreateFrozenBrush("#F59E0B");
+    private static readonly SolidColorBrush LatencyHighBrush = CreateFrozenBrush("#EF4444");
+    private static readonly SolidColorBrush LatencyTextActiveBrush = CreateFrozenBrush("#E2E8F0");
+    private static readonly SolidColorBrush LatencyTextMutedBrush = CreateFrozenBrush("#94A3B8");
+    private static readonly SolidColorBrush OverlayIndigoBrush = CreateFrozenBrush("#6366F1");
+    private static readonly SolidColorBrush OverlaySlateBrush = CreateFrozenBrush("#94A3B8");
+    private static readonly SolidColorBrush ToastUploadAccentBrush = CreateFrozenBrush("#6366F1");
+    private static readonly SolidColorBrush ToastUploadBorderBrush = CreateFrozenBrush("#4F46E5");
+    private static readonly SolidColorBrush ToastUploadPercentBrush = CreateFrozenBrush("#818CF8");
+    private static readonly SolidColorBrush ToastSuccessBrush = CreateFrozenBrush("#10B981");
+    private static readonly SolidColorBrush ToastErrorBrush = CreateFrozenBrush("#EF4444");
+    private static readonly SolidColorBrush ToolbarButtonNormalBgBrush = CreateFrozenBrush("#1E293B");
+    private static readonly SolidColorBrush ToolbarButtonNormalBorderBrush = CreateFrozenBrush("#475569");
+    private static readonly SolidColorBrush ToolbarButtonNormalFgBrush = CreateFrozenBrush("#E2E8F0");
+    private static readonly SolidColorBrush AudioMutedBgBrush = CreateFrozenBrush("#3B1D26");
+    private static readonly SolidColorBrush AudioMutedBorderBrush = CreateFrozenBrush("#EF4444");
+    private static readonly SolidColorBrush AudioMutedIconBrush = CreateFrozenBrush("#FCA5A5");
+    private static readonly SolidColorBrush AudioUnavailableIconBrush = CreateFrozenBrush("#64748B");
+    private static readonly System.Windows.Media.Geometry AudioActiveIconGeometry = CreateFrozenGeometry("M 11,5 L 6,9 H 2 V 15 H 6 L 11,19 Z M 15.5,8.5 A 5,5 0 0 1 15.5,15.5 M 18.5,5.5 A 9,9 0 0 1 18.5,18.5");
+    private static readonly System.Windows.Media.Geometry AudioMutedIconGeometry = CreateFrozenGeometry("M 11,5 L 6,9 H 2 V 15 H 6 L 11,19 Z M 22,9 L 16,15 M 16,9 L 22,15");
+    private static readonly System.Windows.Media.Geometry ToastUploadIconGeometry = CreateFrozenGeometry("M 12,17 V 5 M 7,10 L 12,5 L 17,10 M 4,19 H 20");
+    private static readonly System.Windows.Media.Geometry ToastSuccessIconGeometry = CreateFrozenGeometry("M 20,6 L 9,17 L 4,12");
+    private static readonly System.Windows.Media.Geometry ToastErrorIconGeometry = CreateFrozenGeometry("M 18,6 L 6,18 M 6,6 L 18,18");
+
+    private static SolidColorBrush CreateFrozenBrush(string hex)
+    {
+        var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static System.Windows.Media.Geometry CreateFrozenGeometry(string pathData)
+    {
+        var geometry = System.Windows.Media.Geometry.Parse(pathData);
+        geometry.Freeze();
+        return geometry;
+    }
 
     private const byte OpFrame = 0x01;
     private const byte OpInput = 0x02;
@@ -673,10 +893,13 @@ public partial class AcessoRemotoViewerWindow : Window
     public AcessoRemotoViewerWindow(string? initialServerUrl = null, string? initialTargetId = null, string? initialPassword = null)
     {
         _keyboardHookProc = KeyboardHookCallback;
+        _transferFlowController.ActiveTransferCountChanged += OnActiveTransferCountChanged;
         InitializeComponent();
 
         LoadBrandLogo();
         RebuildMonitorButtons(Array.Empty<string>());
+        UpdateVideoQualityUi();
+        UpdateAudioUi();
 
         LvFiles.ItemsSource = _fileItems;
         LstChat.ItemsSource = _chatItems;
@@ -736,6 +959,269 @@ public partial class AcessoRemotoViewerWindow : Window
 
     private void PopupActions_Click(object sender, RoutedEventArgs e) => PopupActions.IsOpen = false;
 
+    private void PopupVideoQuality_Closed(object? sender, EventArgs e)
+    {
+        _popupVideoQualityClosedTick = Environment.TickCount64;
+    }
+
+    private void BtnVideoQuality_Click(object sender, RoutedEventArgs e)
+    {
+        // StaysOpen=False fecha o popup no MouseDown antes do Click; evita reabrir imediatamente ao clicar para fechar.
+        if (!PopupVideoQuality.IsOpen && Environment.TickCount64 - _popupVideoQualityClosedTick < 220)
+            return;
+
+        UpdateVideoQualityUi();
+        PopupVideoQuality.IsOpen = !PopupVideoQuality.IsOpen;
+    }
+
+    private void BtnQualityOption_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string tag })
+            return;
+
+        if (string.Equals(tag, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            _selectedVideoQualityAuto = true;
+        }
+        else if (int.TryParse(tag, out int q))
+        {
+            _selectedVideoQualityAuto = false;
+            _selectedVideoQuality = Math.Clamp(q, 10, 100);
+        }
+        else
+        {
+            return;
+        }
+
+        _hostAppliedVideoStatusText = null;
+        UpdateVideoQualityUi();
+        SendCurrentVideoSettings();
+    }
+
+    private void BtnFpsOption_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string tag } || !int.TryParse(tag, out int fps))
+            return;
+
+        _selectedVideoFps = fps > 0 ? Math.Clamp(fps, 10, 60) : 0;
+        _hostAppliedVideoStatusText = null;
+        UpdateVideoQualityUi();
+        SendCurrentVideoSettings();
+    }
+
+    private void SendCurrentVideoSettings()
+    {
+        if (!_isConnected || !_isSessionAccepted)
+            return;
+
+        _hostAppliedVideoStatusText = null;
+        float? manualScale = _selectedVideoQualityAuto
+            ? null
+            : AcessoRemotoProtocol.ComputeManualVideoScaleFactor(_selectedVideoQuality);
+
+        SendJson(new
+        {
+            type = AcessoRemotoProtocol.TypeVideoSettings,
+            quality_auto = _selectedVideoQualityAuto,
+            quality = _selectedVideoQualityAuto ? (int?)null : _selectedVideoQuality,
+            fps = _selectedVideoFps > 0 ? (int?)_selectedVideoFps : null,
+            scale_factor = manualScale
+        });
+    }
+
+    private void UpdateVideoQualityUi()
+    {
+        if (BtnVideoQuality == null || LblVideoQualityBadge == null)
+            return;
+
+        bool hasOverride = !_selectedVideoQualityAuto || _selectedVideoFps > 0;
+        string qualityLabel = _selectedVideoQualityAuto ? "Auto" : $"{_selectedVideoQuality}%";
+        string fpsLabel = _selectedVideoFps > 0 ? $"{_selectedVideoFps} fps" : "Auto (25 fps)";
+
+        if (!hasOverride)
+            LblVideoQualityBadge.Text = "Auto";
+        else if (_selectedVideoQualityAuto)
+            LblVideoQualityBadge.Text = $"{_selectedVideoFps} fps";
+        else if (_selectedVideoFps <= 0)
+            LblVideoQualityBadge.Text = $"{_selectedVideoQuality}%";
+        else
+            LblVideoQualityBadge.Text = $"{_selectedVideoQuality}% • {_selectedVideoFps}";
+
+        BtnVideoQuality.ToolTip = $"Qualidade: {qualityLabel} • FPS: {fpsLabel}";
+        BtnVideoQuality.Background = hasOverride ? ToastUploadBorderBrush : ToolbarButtonNormalBgBrush;
+        BtnVideoQuality.BorderBrush = hasOverride ? ToastUploadAccentBrush : ToolbarButtonNormalBorderBrush;
+        if (PathVideoQuality != null)
+            PathVideoQuality.Stroke = hasOverride ? Brushes.White : ToolbarButtonNormalFgBrush;
+        LblVideoQualityBadge.Foreground = hasOverride ? Brushes.White : ToolbarButtonNormalFgBrush;
+
+        var selectedBg = ToastUploadAccentBrush;
+        var normalBg = TryFindResource("Theme.SurfaceBg") as System.Windows.Media.Brush ?? ToolbarButtonNormalBgBrush;
+        var normalFg = TryFindResource("Theme.TextPrimary") as System.Windows.Media.Brush ?? Brushes.White;
+        var normalBorder = TryFindResource("Theme.BorderStrong") as System.Windows.Media.Brush ?? ToolbarButtonNormalBorderBrush;
+
+        if (PnlQualityOptions != null)
+        {
+            foreach (var btn in PnlQualityOptions.Children.OfType<Button>())
+            {
+                bool isSelected = btn.Tag is string tag &&
+                    (_selectedVideoQualityAuto
+                        ? string.Equals(tag, "auto", StringComparison.OrdinalIgnoreCase)
+                        : int.TryParse(tag, out int q) && q == _selectedVideoQuality);
+
+                btn.Background = isSelected ? selectedBg : normalBg;
+                btn.Foreground = isSelected ? Brushes.White : normalFg;
+                btn.BorderBrush = isSelected ? selectedBg : normalBorder;
+            }
+        }
+
+        if (PnlFpsOptions != null)
+        {
+            foreach (var btn in PnlFpsOptions.Children.OfType<Button>())
+            {
+                bool isSelected = btn.Tag is string tag && int.TryParse(tag, out int f) && f == _selectedVideoFps;
+                btn.Background = isSelected ? selectedBg : normalBg;
+                btn.Foreground = isSelected ? Brushes.White : normalFg;
+                btn.BorderBrush = isSelected ? selectedBg : normalBorder;
+            }
+        }
+
+        if (LblVideoSettingsHint != null)
+        {
+            if (_hasMonitorsListCapabilityInfo && !_hostSupportsVideoSettings)
+            {
+                LblVideoSettingsHint.Text = "O SistecHub no computador remoto está desatualizado e não suporta ajuste remoto de qualidade/FPS. Atualize o host remoto.";
+            }
+            else if (!string.IsNullOrEmpty(_hostAppliedVideoStatusText))
+            {
+                LblVideoSettingsHint.Text = _hostAppliedVideoStatusText;
+            }
+            else if (_selectedVideoQualityAuto)
+            {
+                LblVideoSettingsHint.Text = $"Auto ajusta a qualidade automaticamente durante transferências • {fpsLabel}.";
+            }
+            else
+            {
+                int scalePct = (int)Math.Round(AcessoRemotoProtocol.ComputeManualVideoScaleFactor(_selectedVideoQuality) * 100);
+                string scaleDesc = scalePct < 100 ? $", escala {scalePct}%" : ", resolução nativa";
+                LblVideoSettingsHint.Text = $"Qualidade fixa em {_selectedVideoQuality}% ({scaleDesc.TrimStart(',', ' ')}) • {fpsLabel}.";
+            }
+        }
+    }
+
+    private AcessoRemotoAudioPlayer? EnsureAudioPlayer()
+    {
+        if (_isClosingSession || !_isConnected || !_isSessionAccepted || _isAudioMuted)
+            return null;
+
+        lock (_audioPlayerLock)
+        {
+            if (_isClosingSession || !_isConnected || !_isSessionAccepted || _isAudioMuted)
+                return null;
+
+            _audioPlayer ??= new AcessoRemotoAudioPlayer(
+                initiallyMuted: _isAudioMuted,
+                onLocalAvailabilityChanged: _ => { Dispatcher.InvokeAsync(UpdateAudioUi); });
+            return _audioPlayer;
+        }
+    }
+
+    private void DisposeAudioPlayer()
+    {
+        AcessoRemotoAudioPlayer? player;
+        lock (_audioPlayerLock)
+        {
+            player = _audioPlayer;
+            _audioPlayer = null;
+        }
+
+        if (player is not null)
+        {
+            try { player.SetMuted(true); } catch { }
+            _ = Task.Run(() =>
+            {
+                try { player.Dispose(); } catch { }
+            });
+        }
+    }
+
+    private void BtnToggleAudio_Click(object sender, RoutedEventArgs e)
+    {
+        _isAudioMuted = !_isAudioMuted;
+        lock (_audioPlayerLock)
+        {
+            _audioPlayer?.SetMuted(_isAudioMuted);
+        }
+
+        UpdateAudioUi();
+        SendCurrentAudioSettings();
+    }
+
+    private void SendCurrentAudioSettings()
+    {
+        if (!_isConnected || !_isSessionAccepted)
+            return;
+        if (_hasMonitorsListCapabilityInfo && !_hostSupportsAudio)
+            return;
+
+        SendJson(new
+        {
+            type = AcessoRemotoProtocol.TypeAudioSettings,
+            audio_enabled = !_isAudioMuted
+        });
+    }
+
+    private void UpdateAudioUi()
+    {
+        if (BtnToggleAudio == null || PathToggleAudio == null)
+            return;
+
+        bool localUnavailable;
+        lock (_audioPlayerLock)
+        {
+            localUnavailable = _audioPlayer?.LocalPlaybackUnavailable == true;
+        }
+
+        if (_hasMonitorsListCapabilityInfo && !_hostSupportsAudio)
+        {
+            PathToggleAudio.Data = AudioMutedIconGeometry;
+            PathToggleAudio.Stroke = AudioUnavailableIconBrush;
+            BtnToggleAudio.Background = ToolbarButtonNormalBgBrush;
+            BtnToggleAudio.BorderBrush = ToolbarButtonNormalBorderBrush;
+            BtnToggleAudio.ToolTip = "O SistecHub no computador remoto está desatualizado e não suporta áudio remoto.";
+            return;
+        }
+
+        if (_isAudioMuted)
+        {
+            PathToggleAudio.Data = AudioMutedIconGeometry;
+            PathToggleAudio.Stroke = AudioMutedIconBrush;
+            BtnToggleAudio.Background = AudioMutedBgBrush;
+            BtnToggleAudio.BorderBrush = AudioMutedBorderBrush;
+            BtnToggleAudio.ToolTip = "Som remoto mutado (Clique para desmutar)";
+            return;
+        }
+
+        if (!_hostAudioAvailable)
+        {
+            PathToggleAudio.Data = AudioMutedIconGeometry;
+            PathToggleAudio.Stroke = AudioUnavailableIconBrush;
+            BtnToggleAudio.Background = ToolbarButtonNormalBgBrush;
+            BtnToggleAudio.BorderBrush = ToolbarButtonNormalBorderBrush;
+            BtnToggleAudio.ToolTip = string.IsNullOrWhiteSpace(_hostAudioStatusMessage)
+                ? "Sem dispositivo de áudio disponível no computador remoto (Clique para mutar)"
+                : $"{_hostAudioStatusMessage} (Clique para mutar)";
+            return;
+        }
+
+        PathToggleAudio.Data = AudioActiveIconGeometry;
+        PathToggleAudio.Stroke = localUnavailable ? AudioUnavailableIconBrush : ToolbarButtonNormalFgBrush;
+        BtnToggleAudio.Background = ToolbarButtonNormalBgBrush;
+        BtnToggleAudio.BorderBrush = ToolbarButtonNormalBorderBrush;
+        BtnToggleAudio.ToolTip = localUnavailable
+            ? "Som remoto ativo, mas nenhum dispositivo de saída de áudio local está disponível."
+            : "Som remoto ativo (Clique para mutar)";
+    }
+
     #region Navegação por Abas (Segmented Pills)
 
     private void NavBtnScreen_Click(object sender, RoutedEventArgs e) => SwitchTab(0);
@@ -787,6 +1273,16 @@ public partial class AcessoRemotoViewerWindow : Window
         {
             ImgRemoteScreen.Focus();
         }
+        else if (tabIndex == 1 && _isConnected && _isSessionAccepted && !_initialFilesLoaded)
+        {
+            _initialFilesLoaded = true;
+            var initialPath = string.IsNullOrWhiteSpace(_currentRemotePath) ? "C:\\" : _currentRemotePath;
+            _ = Task.Run(async () =>
+            {
+                await EnsureFileChannelConnectedAsync().ConfigureAwait(false);
+                await SendFileJsonAsync(new { type = "fs_list", path = initialPath }).ConfigureAwait(false);
+            });
+        }
     }
 
     #endregion
@@ -814,6 +1310,11 @@ public partial class AcessoRemotoViewerWindow : Window
         _connectedTargetId = targetId;
         _connectedPassword = password;
         _sessionToken = null;
+        _wasSessionEverAccepted = false;
+        _isReconnectingSession = false;
+        _sessionEndedByRemoteUser = false;
+        _isConnectionOverlayTerminal = false;
+        HideConnectionOverlay();
         CloseFileChannelInternal();
 
         _ = AcessoRemotoLogService.SendLogAsync(targetId);
@@ -828,30 +1329,41 @@ public partial class AcessoRemotoViewerWindow : Window
             _ws = new ClientWebSocket();
             _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(10);
 
-            await _ws.ConnectAsync(new Uri(serverUrl), _cts.Token);
-
-            var (techName, techAvatar) = GetEffectiveTechnicianInfo();
-
-            var authPayload = JsonSerializer.Serialize(new
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
             {
-                type = "connect_viewer",
-                target_id = targetId,
-                password = password,
-                technician_name = techName,
-                technician_avatar = techAvatar
-            });
+                connectCts.CancelAfter(TimeSpan.FromSeconds(15));
+                await _ws.ConnectAsync(new Uri(serverUrl), connectCts.Token);
 
-            var authBytes = Encoding.UTF8.GetBytes(authPayload);
+                var (techName, techAvatar) = GetEffectiveTechnicianInfo();
+
+                var authPayload = JsonSerializer.Serialize(new
+                {
+                    type = "connect_viewer",
+                    target_id = targetId,
+                    password = password,
+                    technician_name = techName,
+                    technician_avatar = techAvatar
+                });
+
+                var authBytes = Encoding.UTF8.GetBytes(authPayload);
+                await _ws.SendAsync(new ArraySegment<byte>(authBytes), WebSocketMessageType.Text, true, connectCts.Token);
+            }
+
             var ws = _ws;
             var cts = _cts;
-            await ws.SendAsync(new ArraySegment<byte>(authBytes), WebSocketMessageType.Text, true, cts.Token);
-
-            _ = Task.Run(() => ReceiveLoopAsync(ws, cts.Token));
+            StartReceiveAndDecodeLoops(ws, cts.Token);
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Erro ao conectar: {ex.Message}", "Erro de Conexão", MessageBoxButton.OK, MessageBoxImage.Error);
-            _ = EndSessionAndCloseAsync();
+            if (DisconnectedCard.Visibility != Visibility.Visible)
+            {
+                ShowConnectionDroppedOverlay($"Falha ao conectar ao servidor: {ex.Message}");
+            }
+            else
+            {
+                MessageBox.Show($"Erro ao conectar: {ex.Message}", "Erro de Conexão", MessageBoxButton.OK, MessageBoxImage.Error);
+                _ = EndSessionAndCloseAsync();
+            }
         }
     }
 
@@ -917,6 +1429,52 @@ public partial class AcessoRemotoViewerWindow : Window
         }
     }
 
+    private static async Task<ClientWebSocket> ConnectViewerFileWebSocketAsync(Uri fileUri, Uri fallbackUri, CancellationToken ct)
+    {
+        static ClientWebSocket CreateConfiguredSocket()
+        {
+            var ws = new ClientWebSocket();
+            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+            ws.Options.SetBuffer(
+                AcessoRemotoProtocol.DedicatedWebSocketBufferSize,
+                AcessoRemotoProtocol.DedicatedWebSocketBufferSize);
+            return ws;
+        }
+
+        if (!fileUri.Equals(fallbackUri))
+        {
+            var primaryWs = CreateConfiguredSocket();
+            try
+            {
+                using var primaryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                primaryCts.CancelAfter(TimeSpan.FromSeconds(4));
+                await primaryWs.ConnectAsync(fileUri, primaryCts.Token).ConfigureAwait(false);
+                return primaryWs;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                primaryWs.Dispose();
+                throw;
+            }
+            catch
+            {
+                primaryWs.Dispose();
+            }
+        }
+
+        var fallbackWs = CreateConfiguredSocket();
+        try
+        {
+            await fallbackWs.ConnectAsync(fallbackUri, ct).ConfigureAwait(false);
+            return fallbackWs;
+        }
+        catch
+        {
+            fallbackWs.Dispose();
+            throw;
+        }
+    }
+
     private async Task ConnectFileChannelCoreAsync(CancellationToken sessionCt)
     {
         var serverUrl = _connectedServerUrl;
@@ -930,16 +1488,19 @@ public partial class AcessoRemotoViewerWindow : Window
         if (string.IsNullOrWhiteSpace(sessionToken) && string.IsNullOrWhiteSpace(password))
             return;
 
+        if (!Uri.TryCreate(serverUrl, UriKind.Absolute, out var mainUri))
+            return;
+
+        var fileUri = AcessoRemotoProtocol.BuildFileChannelUri(mainUri);
         var fileCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
-        var wsFile = new ClientWebSocket();
-        wsFile.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+        ClientWebSocket? wsFile = null;
 
         try
         {
             using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(fileCts.Token))
             {
-                connectCts.CancelAfter(TimeSpan.FromSeconds(6));
-                await wsFile.ConnectAsync(new Uri(serverUrl), connectCts.Token).ConfigureAwait(false);
+                connectCts.CancelAfter(TimeSpan.FromSeconds(8));
+                wsFile = await ConnectViewerFileWebSocketAsync(fileUri, mainUri, connectCts.Token).ConfigureAwait(false);
 
                 var authPayload = JsonSerializer.Serialize(new
                 {
@@ -994,13 +1555,14 @@ public partial class AcessoRemotoViewerWindow : Window
             try { prevWs?.Dispose(); } catch { }
             try { prevCts?.Dispose(); } catch { }
 
-            _ = Task.Run(() => ReceiveFileLoopAsync(wsFile, fileCts.Token));
+            var readyWs = wsFile;
+            _ = Task.Run(() => ReceiveFileLoopAsync(readyWs, fileCts.Token));
         }
         catch
         {
             Interlocked.Exchange(ref _lastFileChannelAttemptTick, Environment.TickCount64);
             try { fileCts.Cancel(); } catch { }
-            try { wsFile.Dispose(); } catch { }
+            try { wsFile?.Dispose(); } catch { }
             try { fileCts.Dispose(); } catch { }
         }
     }
@@ -1033,6 +1595,17 @@ public partial class AcessoRemotoViewerWindow : Window
                 {
                     var json = Encoding.UTF8.GetString(buffer, 0, totalReceived);
                     ProcessControlMessage(json);
+                }
+                else if (result.MessageType == WebSocketMessageType.Binary && totalReceived > 0)
+                {
+                    if (buffer[0] == AcessoRemotoProtocol.OpFileAck)
+                    {
+                        HandleIncomingFileAck(buffer.AsSpan(0, totalReceived));
+                    }
+                    else if (buffer[0] == AcessoRemotoProtocol.OpFileChunk)
+                    {
+                        await ProcessBinaryFileChunkPacketAsync(buffer, totalReceived, ct).ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -1096,27 +1669,447 @@ public partial class AcessoRemotoViewerWindow : Window
                 if (result.MessageType == WebSocketMessageType.Text)
                 {
                     var json = Encoding.UTF8.GetString(buffer, 0, totalReceived);
-                    ProcessControlMessage(json);
+                    var fallbackCh = _mainFallbackFileChannel;
+                    if (fallbackCh != null && IsBulkFileChunkJson(json))
+                    {
+                        if (Interlocked.Increment(ref _mainFallbackQueuedJsonChunks) <= MaxMainFallbackQueuedBinaryChunks)
+                        {
+                            if (!fallbackCh.Writer.TryWrite((null, 0, json)))
+                            {
+                                Interlocked.Decrement(ref _mainFallbackQueuedJsonChunks);
+                            }
+                        }
+                        else
+                        {
+                            Interlocked.Decrement(ref _mainFallbackQueuedJsonChunks);
+                        }
+                    }
+                    else
+                    {
+                        ProcessControlMessage(json);
+                    }
                 }
                 else if (result.MessageType == WebSocketMessageType.Binary && totalReceived > 0)
                 {
-                    ProcessBinaryPacket(buffer, totalReceived);
+                    byte opcode = buffer[0];
+                    if (opcode == OpFrame)
+                    {
+                        byte[] rented = ArrayPool<byte>.Shared.Rent(totalReceived);
+                        Buffer.BlockCopy(buffer, 0, rented, 0, totalReceived);
+                        lock (_rawFrameSlotLock)
+                        {
+                            if (_rawFrameBuffer is not null)
+                            {
+                                ArrayPool<byte>.Shared.Return(_rawFrameBuffer);
+                            }
+                            _rawFrameBuffer = rented;
+                            _rawFrameLength = totalReceived;
+
+                            while (_pendingTilePackets.Count > 0)
+                            {
+                                var (oldTileBuf, _) = _pendingTilePackets.Dequeue();
+                                ArrayPool<byte>.Shared.Return(oldTileBuf);
+                            }
+                        }
+
+                        try
+                        {
+                            if (_rawFrameSignal is { CurrentCount: 0 } sig)
+                                sig.Release();
+                        }
+                        catch { }
+                    }
+                    else if (opcode == AcessoRemotoProtocol.OpFrameTiles)
+                    {
+                        byte[] rented = ArrayPool<byte>.Shared.Rent(totalReceived);
+                        Buffer.BlockCopy(buffer, 0, rented, 0, totalReceived);
+                        lock (_rawFrameSlotLock)
+                        {
+                            while (_pendingTilePackets.Count >= 32)
+                            {
+                                var (droppedTileBuf, _) = _pendingTilePackets.Dequeue();
+                                ArrayPool<byte>.Shared.Return(droppedTileBuf);
+                            }
+                            _pendingTilePackets.Enqueue((rented, totalReceived));
+                        }
+
+                        try
+                        {
+                            if (_rawFrameSignal is { CurrentCount: 0 } sig)
+                                sig.Release();
+                        }
+                        catch { }
+                    }
+                    else if (opcode == AcessoRemotoProtocol.OpFileAck)
+                    {
+                        HandleIncomingFileAck(buffer.AsSpan(0, totalReceived));
+                    }
+                    else if (opcode == AcessoRemotoProtocol.OpFileChunk)
+                    {
+                        if (AcessoRemotoProtocol.TryPeekBinaryFileChunkTransferId(buffer.AsSpan(0, totalReceived), out var peekTid) &&
+                            IsTransferCancelled(peekTid))
+                        {
+                            continue;
+                        }
+
+                        // Offload de fallback no canal principal para que I/O de disco nunca trave vídeo/ping,
+                        // mantendo teto rígido de RAM (máx. 64 chunks na fila de fallback).
+                        var fallbackCh = _mainFallbackFileChannel;
+                        if (fallbackCh != null)
+                        {
+                            if (Interlocked.Increment(ref _mainFallbackQueuedBinaryChunks) <= MaxMainFallbackQueuedBinaryChunks)
+                            {
+                                byte[] rented = ArrayPool<byte>.Shared.Rent(totalReceived);
+                                Buffer.BlockCopy(buffer, 0, rented, 0, totalReceived);
+                                if (!fallbackCh.Writer.TryWrite((rented, totalReceived, null)))
+                                {
+                                    Interlocked.Decrement(ref _mainFallbackQueuedBinaryChunks);
+                                    ArrayPool<byte>.Shared.Return(rented);
+                                }
+                            }
+                            else
+                            {
+                                Interlocked.Decrement(ref _mainFallbackQueuedBinaryChunks);
+                            }
+                        }
+                        else
+                        {
+                            await ProcessBinaryFileChunkPacketAsync(buffer, totalReceived, ct).ConfigureAwait(false);
+                        }
+                    }
+                    else if (opcode == AcessoRemotoProtocol.OpPong && totalReceived >= 9)
+                    {
+                        long sentTimestamp = BinaryPrimitives.ReadInt64BigEndian(buffer.AsSpan(1, 8));
+                        RecordLatencyPong(sentTimestamp, fromBinary: true);
+                    }
+                    else if (opcode == AcessoRemotoProtocol.OpAudio)
+                    {
+                        if (!_isAudioMuted && _isSessionAccepted)
+                        {
+                            EnsureAudioPlayer()?.EnqueueBinaryAudioPacket(buffer.AsSpan(0, totalReceived));
+                        }
+                    }
+                    else
+                    {
+                        ProcessBinaryPacket(buffer, totalReceived);
+                    }
                 }
             }
         }
         catch { }
         finally
         {
-            await Dispatcher.InvokeAsync(async () =>
+            ClearRawFrameBuffers();
+            if (_isReconnectingSession && ReferenceEquals(_ws, ws))
             {
-                if (!_isClosingSession && !_isReconnectingWithPassword && ReferenceEquals(_ws, ws))
+                _reconnectAttemptTcs?.TrySetResult(
+                    new ReconnectAttemptResult(ReconnectOutcome.TransientError, "Conexão interrompida durante a tentativa de reconexão."));
+            }
+            else
+            {
+                await Dispatcher.InvokeAsync(async () =>
                 {
-                    await EndSessionAndCloseAsync(
-                        reason: "Conexão encerrada.",
-                        displayMessageToTechnician: null);
-                }
-            });
+                    if (_isClosingSession || _isReconnectingWithPassword || _sessionEndedByRemoteUser || _isConnectionOverlayTerminal || !ReferenceEquals(_ws, ws))
+                        return;
+
+                    if (_wasSessionEverAccepted || _isSessionAccepted)
+                    {
+                        await StartAutomaticReconnectAsync(ws, initialReason: "A conexão com o computador remoto foi perdida.");
+                    }
+                    else if (DisconnectedCard.Visibility != Visibility.Visible)
+                    {
+                        ShowConnectionDroppedOverlay("A conexão com o computador remoto foi encerrada inesperadamente.");
+                    }
+                    else
+                    {
+                        await EndSessionAndCloseAsync(
+                            reason: "Conexão encerrada.",
+                            displayMessageToTechnician: null);
+                    }
+                });
+            }
         }
+    }
+
+    private void StartReceiveAndDecodeLoops(ClientWebSocket ws, CancellationToken ct)
+    {
+        ClearRawFrameBuffers();
+        _rawFrameSignal?.Dispose();
+        var signal = new SemaphoreSlim(0, 1);
+        _rawFrameSignal = signal;
+
+        var prevFallback = Interlocked.Exchange(ref _mainFallbackFileChannel, null);
+        prevFallback?.Writer.TryComplete();
+        Interlocked.Exchange(ref _mainFallbackQueuedBinaryChunks, 0);
+        Interlocked.Exchange(ref _mainFallbackQueuedJsonChunks, 0);
+        var fallbackChannel = Channel.CreateUnbounded<(byte[]? RentedBinaryPacket, int BinaryLength, string? ControlJson)>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = true
+        });
+        _mainFallbackFileChannel = fallbackChannel;
+
+        _ = Task.Run(() => DrainMainFallbackFileChunksAsync(fallbackChannel, ct));
+        _ = Task.Run(() => DecodeLoopAsync(ws, signal, ct));
+        _ = Task.Run(() => ReceiveLoopAsync(ws, ct));
+    }
+
+    private static bool IsBulkFileChunkJson(string json)
+    {
+        if (string.IsNullOrEmpty(json))
+            return false;
+
+        int headLen = Math.Min(json.Length, 256);
+        var head = json.AsSpan(0, headLen);
+        return head.Contains("\"fs_download_chunk\"".AsSpan(), StringComparison.Ordinal)
+            || head.Contains("\"clipboard_file_chunk\"".AsSpan(), StringComparison.Ordinal);
+    }
+
+    private async Task DrainMainFallbackFileChunksAsync(Channel<(byte[]? RentedBinaryPacket, int BinaryLength, string? ControlJson)> channel, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var item in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                if (item.RentedBinaryPacket is not null && ReferenceEquals(_mainFallbackFileChannel, channel))
+                    Interlocked.Decrement(ref _mainFallbackQueuedBinaryChunks);
+                else if (!string.IsNullOrEmpty(item.ControlJson) && ReferenceEquals(_mainFallbackFileChannel, channel))
+                    Interlocked.Decrement(ref _mainFallbackQueuedJsonChunks);
+
+                try
+                {
+                    if (item.RentedBinaryPacket is not null)
+                    {
+                        await ProcessBinaryFileChunkPacketAsync(item.RentedBinaryPacket, item.BinaryLength, ct).ConfigureAwait(false);
+                    }
+                    else if (!string.IsNullOrEmpty(item.ControlJson))
+                    {
+                        ProcessControlMessage(item.ControlJson);
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    if (item.RentedBinaryPacket is not null)
+                    {
+                        ArrayPool<byte>.Shared.Return(item.RentedBinaryPacket);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+        finally
+        {
+            while (channel.Reader.TryRead(out var leftover))
+            {
+                if (leftover.RentedBinaryPacket is not null)
+                {
+                    if (ReferenceEquals(_mainFallbackFileChannel, channel))
+                        Interlocked.Decrement(ref _mainFallbackQueuedBinaryChunks);
+                    ArrayPool<byte>.Shared.Return(leftover.RentedBinaryPacket);
+                }
+                else if (!string.IsNullOrEmpty(leftover.ControlJson))
+                {
+                    if (ReferenceEquals(_mainFallbackFileChannel, channel))
+                        Interlocked.Decrement(ref _mainFallbackQueuedJsonChunks);
+                }
+            }
+        }
+    }
+
+    private void OnActiveTransferCountChanged(int activeCount)
+    {
+        int prev = Interlocked.Exchange(ref _lastObservedActiveTransferCount, activeCount);
+        if (prev <= 0 && activeCount > 0)
+        {
+            try
+            {
+                if (_latencyLoopWakeSignal.CurrentCount == 0)
+                    _latencyLoopWakeSignal.Release();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void HandleIncomingFileAck(ReadOnlySpan<byte> packet)
+    {
+        if (AcessoRemotoProtocol.TryParseBinaryFileAckPacket(
+                packet,
+                out _,
+                out bool userInputActive,
+                out long ackedOffset,
+                out int rttMs,
+                out int baselineRttMs,
+                out string transferId))
+        {
+            _transferFlowController.OnAckReceived(transferId, ackedOffset, rttMs, baselineRttMs, userInputActive);
+        }
+    }
+
+    private void SendFileAckIfSupported(byte subType, long ackedOffset, string? transferId)
+    {
+        if (!_hostSupportsFileFlowControl || string.IsNullOrEmpty(transferId))
+            return;
+
+        var (rttMs, baselineRttMs, userInputActive) = _transferFlowController.GetTelemetrySnapshot();
+        var ackPkt = AcessoRemotoProtocol.BuildBinaryFileAckPacket(
+            subType,
+            userInputActive,
+            ackedOffset,
+            rttMs,
+            baselineRttMs,
+            transferId);
+        _ = SendFileAckAsync(ackPkt);
+    }
+
+    private async Task SendFileAckAsync(byte[] ackPacket)
+    {
+        if (!_isConnected)
+            return;
+
+        ClientWebSocket? wsFile = _isFileChannelReady ? _wsFile : null;
+        if (_isFileChannelReady && wsFile is { State: WebSocketState.Open })
+        {
+            try
+            {
+                await _wsFileSendLock.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (_isConnected && _isFileChannelReady && wsFile.State == WebSocketState.Open)
+                    {
+                        await wsFile.SendAsync(new ArraySegment<byte>(ackPacket), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
+                        return;
+                    }
+                }
+                finally
+                {
+                    _wsFileSendLock.Release();
+                }
+            }
+            catch
+            {
+                _isFileChannelReady = false;
+            }
+        }
+
+        var ws = _ws;
+        if (!_isConnected || ws == null || ws.State != WebSocketState.Open)
+            return;
+
+        Interlocked.Increment(ref _pendingHighPriorityControlWrites);
+        try
+        {
+            await _wsSendLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_isConnected && ws.State == WebSocketState.Open)
+                {
+                    await ws.SendAsync(new ArraySegment<byte>(ackPacket), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _wsSendLock.Release();
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingHighPriorityControlWrites);
+        }
+    }
+
+    private void ClearRawFrameBuffers()
+    {
+        lock (_rawFrameSlotLock)
+        {
+            if (_rawFrameBuffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_rawFrameBuffer);
+                _rawFrameBuffer = null;
+                _rawFrameLength = 0;
+            }
+            while (_pendingTilePackets.Count > 0)
+            {
+                var (oldTileBuf, _) = _pendingTilePackets.Dequeue();
+                ArrayPool<byte>.Shared.Return(oldTileBuf);
+            }
+        }
+    }
+
+    private async Task DecodeLoopAsync(ClientWebSocket ws, SemaphoreSlim signal, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+            {
+                await signal.WaitAsync(ct).ConfigureAwait(false);
+
+                while (!ct.IsCancellationRequested)
+                {
+                    byte[]? fullBuf = null;
+                    int fullLen = 0;
+                    byte[]? tileBuf = null;
+                    int tileLen = 0;
+
+                    lock (_rawFrameSlotLock)
+                    {
+                        if (_rawFrameBuffer is not null)
+                        {
+                            fullBuf = _rawFrameBuffer;
+                            fullLen = _rawFrameLength;
+                            _rawFrameBuffer = null;
+                            _rawFrameLength = 0;
+                        }
+                        else if (_pendingTilePackets.Count > 0)
+                        {
+                            (tileBuf, tileLen) = _pendingTilePackets.Dequeue();
+                        }
+                    }
+
+                    if (fullBuf is null && tileBuf is null)
+                        break;
+
+                    if (fullBuf is not null)
+                    {
+                        try
+                        {
+                            DecodeFullFramePacket(fullBuf, fullLen);
+                        }
+                        catch { }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(fullBuf);
+                        }
+                    }
+                    else if (tileBuf is not null)
+                    {
+                        try
+                        {
+                            DecodeDirtyTilesPacket(tileBuf, tileLen);
+                        }
+                        catch { }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(tileBuf);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
     }
 
     private void ProcessControlMessage(string json)
@@ -1148,7 +2141,12 @@ public partial class AcessoRemotoViewerWindow : Window
                             type = "technician_info",
                             technician_name = name,
                             technician_avatar = avatar,
-                            password = string.IsNullOrEmpty(initialPwd) ? null : initialPwd
+                            password = string.IsNullOrEmpty(initialPwd) ? null : initialPwd,
+                            supports_tiles = true,
+                            supports_binary_files = true,
+                            supports_file_flow_control = true,
+                            supports_audio = true,
+                            audio_enabled = !_isAudioMuted
                         });
 
                         if (isUnattended)
@@ -1161,7 +2159,16 @@ public partial class AcessoRemotoViewerWindow : Window
                             SetConnectionState(connected: true, sessionAccepted: false);
                             LblStatusText.Text = "Aguardando autorização do usuário na máquina remota...";
                             StatusDot.Fill = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B"));
-                            WaitingCard.Visibility = Visibility.Visible;
+                            if (_isReconnectingSession)
+                            {
+                                int consentSec = Math.Max(1, (int)Math.Ceiling(Math.Max(1000, ReconnectConsentTimeoutMs) / 1000.0));
+                                ShowReconnectingConsentWaitingOverlay(consentSec);
+                                _reconnectPendingConsentTcs?.TrySetResult(true);
+                            }
+                            else
+                            {
+                                WaitingCard.Visibility = Visibility.Visible;
+                            }
                             if (_isReconnectingWithPassword)
                             {
                                 _isReconnectingWithPassword = false;
@@ -1170,7 +2177,7 @@ public partial class AcessoRemotoViewerWindow : Window
                                 ShowWaitingPasswordError("Senha incorreta ou acesso não supervisionado não configurado neste computador.");
                                 FocusWaitingPasswordInput(selectAll: true);
                             }
-                            else
+                            else if (!_isReconnectingSession)
                             {
                                 ResetWaitingPasswordUiState(clearPassword: false);
                                 FocusWaitingPasswordInput(selectAll: LblWaitingPasswordError.Visibility == Visibility.Visible);
@@ -1189,6 +2196,10 @@ public partial class AcessoRemotoViewerWindow : Window
                         {
                             MarkSessionAccepted(unattended: true);
                         }
+                        else if (_isReconnectingSession)
+                        {
+                            _reconnectAttemptTcs?.TrySetResult(new ReconnectAttemptResult(ReconnectOutcome.AuthFailed, authErr ?? "Falha de autenticação na reconexão."));
+                        }
                         else if (!hadWaitingTcs && WaitingCard.Visibility == Visibility.Visible)
                         {
                             ResetWaitingPasswordUiState(clearPassword: false);
@@ -1202,6 +2213,17 @@ public partial class AcessoRemotoViewerWindow : Window
 
                 case "monitors_list":
                     bool supportsAutoExtract = root.TryGetProperty("auto_extract", out var aeProp) && aeProp.ValueKind == JsonValueKind.True;
+                    bool hostTiles = root.TryGetProperty("supports_tiles", out var st2Prop) && st2Prop.ValueKind == JsonValueKind.True;
+                    bool hostBinFiles = root.TryGetProperty("supports_binary_files", out var sbfProp) && sbfProp.ValueKind == JsonValueKind.True;
+                    bool hostFileFlowControl = root.TryGetProperty("supports_file_flow_control", out var sffcProp) && sffcProp.ValueKind == JsonValueKind.True;
+                    bool hostVideoSettings = root.TryGetProperty("supports_video_settings", out var svsProp) && svsProp.ValueKind == JsonValueKind.True;
+                    bool hostAudio = root.TryGetProperty("supports_audio", out var saProp) && saProp.ValueKind == JsonValueKind.True;
+                    _hostSupportsTiles = hostTiles;
+                    _hostSupportsBinaryFiles = hostBinFiles;
+                    _hostSupportsFileFlowControl = hostFileFlowControl;
+                    _hostSupportsVideoSettings = hostVideoSettings;
+                    _hostSupportsAudio = hostAudio;
+                    _hasMonitorsListCapabilityInfo = true;
                     if (root.TryGetProperty("monitors", out var monProp) && monProp.ValueKind == JsonValueKind.Array)
                     {
                         var monNames = new List<string>();
@@ -1213,12 +2235,68 @@ public partial class AcessoRemotoViewerWindow : Window
 
                         Dispatcher.Invoke(() =>
                         {
+                            bool wasAcceptedBefore = _isSessionAccepted;
                             _hostSupportsAutoExtract = supportsAutoExtract;
                             MarkSessionAccepted();
                             RebuildMonitorButtons(monNames);
+                            UpdateVideoQualityUi();
+                            UpdateAudioUi();
+                            if (wasAcceptedBefore && (!_selectedVideoQualityAuto || _selectedVideoFps > 0))
+                            {
+                                SendCurrentVideoSettings();
+                            }
+                            if (wasAcceptedBefore && _hostSupportsAudio)
+                            {
+                                SendCurrentAudioSettings();
+                            }
                         });
                     }
                     break;
+
+                case AcessoRemotoProtocol.TypeAudioSettingsStatus:
+                {
+                    bool audioAvailable = !root.TryGetProperty("audio_available", out var aaProp) || aaProp.ValueKind != JsonValueKind.False;
+                    string? statusMsg = root.TryGetProperty("message", out var amProp) ? amProp.GetString() : null;
+                    _hostSupportsAudio = true;
+                    _hostAudioAvailable = audioAvailable;
+                    _ = Dispatcher.InvokeAsync(() =>
+                    {
+                        _hostAudioStatusMessage = statusMsg;
+                        UpdateAudioUi();
+                    });
+                    break;
+                }
+
+                case AcessoRemotoProtocol.TypeVideoSettingsStatus:
+                {
+                    bool appliedAuto = root.TryGetProperty("quality_auto", out var qaProp) && qaProp.ValueKind == JsonValueKind.True;
+                    int appliedQuality = root.TryGetProperty("quality", out var qProp) && qProp.TryGetInt32(out int qVal) ? qVal : _selectedVideoQuality;
+                    int appliedFps = root.TryGetProperty("fps", out var fProp) && fProp.TryGetInt32(out int fVal) ? fVal : 0;
+                    float appliedScale = root.TryGetProperty("scale_factor", out var sfProp) && sfProp.TryGetSingle(out float sfVal)
+                        ? sfVal
+                        : (appliedAuto ? 1.0f : AcessoRemotoProtocol.ComputeManualVideoScaleFactor(appliedQuality));
+
+                    _hostSupportsVideoSettings = true;
+                    string fpsDesc = appliedFps > 0 ? $"{appliedFps} fps" : "Auto (25 fps)";
+                    string statusText;
+                    if (appliedAuto)
+                    {
+                        statusText = $"Aplicado no host: Qualidade Auto • {fpsDesc}.";
+                    }
+                    else
+                    {
+                        int scalePct = (int)Math.Round(Math.Clamp(appliedScale, 0.50f, 1.0f) * 100);
+                        string scaleDesc = scalePct < 100 ? $"escala {scalePct}%" : "resolução nativa";
+                        statusText = $"Aplicado no host: {appliedQuality}% ({scaleDesc}) • {fpsDesc}.";
+                    }
+
+                    _ = Dispatcher.InvokeAsync(() =>
+                    {
+                        _hostAppliedVideoStatusText = statusText;
+                        UpdateVideoQualityUi();
+                    });
+                    break;
+                }
 
                 case "block_input_status":
                     var blocked = root.GetProperty("blocked").GetBoolean();
@@ -1262,6 +2340,15 @@ public partial class AcessoRemotoViewerWindow : Window
                     if (AcessoRemotoCursorHelper.TryParseMessage(root, out var cursorState))
                     {
                         Dispatcher.InvokeAsync(() => ApplyRemoteCursorState(cursorState));
+                    }
+                    break;
+                }
+
+                case AcessoRemotoProtocol.TypeLatencyPong:
+                {
+                    if (root.TryGetProperty("ts", out var pingTsProp) && pingTsProp.TryGetInt64(out long sentTimestamp))
+                    {
+                        RecordLatencyPong(sentTimestamp, fromBinary: false);
                     }
                     break;
                 }
@@ -1330,22 +2417,37 @@ public partial class AcessoRemotoViewerWindow : Window
 
                 case AcessoRemotoProtocol.TypeClipboardFileChunk:
                     var chunkTransferId = root.TryGetProperty("transfer_id", out var ctidProp) ? ctidProp.GetString() ?? "" : "";
-                    if (!string.IsNullOrEmpty(chunkTransferId) &&
-                        _viewerClipboardPullStreams.TryGetValue(chunkTransferId, out var pullStream))
+                    var chunkIsLast = root.TryGetProperty("is_last", out var cilProp) && cilProp.GetBoolean();
+                    if (!string.IsNullOrEmpty(chunkTransferId) && !IsTransferCancelled(chunkTransferId))
                     {
-                        var chunkErr = root.TryGetProperty("message", out var ceProp) ? ceProp.GetString() : null;
-                        var chunkB64Str = root.TryGetProperty("chunk_b64", out var cbProp) ? cbProp.GetString() : null;
-                        var chunkIsLast = root.TryGetProperty("is_last", out var cilProp) && cilProp.GetBoolean();
-                        byte[] chunkBytes = !string.IsNullOrEmpty(chunkB64Str)
-                            ? Convert.FromBase64String(chunkB64Str)
-                            : Array.Empty<byte>();
-
-                        pullStream.PushChunk(chunkBytes, chunkIsLast, chunkErr);
-                        if (chunkIsLast || !string.IsNullOrEmpty(chunkErr))
+                        if (_viewerClipboardPullStreams.TryGetValue(chunkTransferId, out var pullStream))
                         {
-                            _viewerClipboardPullStreams.TryRemove(chunkTransferId, out _);
+                            var chunkErr = root.TryGetProperty("message", out var ceProp) ? ceProp.GetString() : null;
+                            var chunkB64Str = root.TryGetProperty("chunk_b64", out var cbProp) ? cbProp.GetString() : null;
+                            var chunkOffset = root.TryGetProperty("offset", out var coProp) ? coProp.GetInt64() : 0L;
+                            byte[] chunkBytes = !string.IsNullOrEmpty(chunkB64Str)
+                                ? Convert.FromBase64String(chunkB64Str)
+                                : Array.Empty<byte>();
+
+                            bool pushed = pullStream.PushChunk(chunkBytes.AsSpan(), chunkOffset + chunkBytes.Length, chunkIsLast, chunkErr);
+                            if (chunkIsLast || !pushed || !string.IsNullOrEmpty(chunkErr))
+                            {
+                                _viewerClipboardPullStreams.TryRemove(chunkTransferId, out _);
+                                if (_viewerClipboardPullScopes.TryRemove(chunkTransferId, out var clipScope))
+                                    clipScope.Dispose();
+                            }
+                        }
+                        else if (!chunkIsLast)
+                        {
+                            MarkTransferCancelled(chunkTransferId);
+                            SendTransferCancelToHost(chunkTransferId);
                         }
                     }
+                    break;
+
+                case AcessoRemotoProtocol.TypeFsTransferCancel:
+                    var cancelTid = root.TryGetProperty("transfer_id", out var cancelTidProp) ? cancelTidProp.GetString() : null;
+                    HandleIncomingTransferCancel(cancelTid);
                     break;
 
                 case "fs_list_res":
@@ -1448,32 +2550,16 @@ public partial class AcessoRemotoViewerWindow : Window
 
                 case "fs_download_chunk":
                     var dlTransferId = root.TryGetProperty("transfer_id", out var dlTidProp) ? dlTidProp.GetString() : null;
+                    if (IsTransferCancelled(dlTransferId))
+                        break;
+
                     var downloadErrMsg = root.TryGetProperty("message", out var dErrProp) ? dErrProp.GetString() : null;
                     if (!string.IsNullOrEmpty(downloadErrMsg))
                     {
-                        string? failedDestPath = null;
-                        bool matchedErrTransfer = false;
-                        lock (_downloadSync)
-                        {
-                            if (!string.IsNullOrEmpty(_activeDownloadTransferId) &&
-                                (string.IsNullOrEmpty(dlTransferId) || string.Equals(dlTransferId, _activeDownloadTransferId, StringComparison.Ordinal)))
-                            {
-                                matchedErrTransfer = true;
-                                _activeDownloadTransferId = null;
-                                try { _downloadStream?.Dispose(); } catch { }
-                                _downloadStream = null;
-                                failedDestPath = _downloadDestPath;
-                            }
-                        }
-
-                        if (!matchedErrTransfer)
+                        if (!CancelActiveDownloadSession(expectedTransferId: dlTransferId, deletePartialFile: true))
                             break;
 
-                        if (!string.IsNullOrEmpty(failedDestPath) && File.Exists(failedDestPath))
-                        {
-                            try { File.Delete(failedDestPath); } catch { }
-                        }
-                        Dispatcher.Invoke(() =>
+                        _ = Dispatcher.InvokeAsync(() =>
                         {
                             TransferProgressBar.Value = 0;
                             LblTransferStatus.Text = $"Falha: {downloadErrMsg}";
@@ -1481,70 +2567,31 @@ public partial class AcessoRemotoViewerWindow : Window
                         });
                         break;
                     }
+                    var isLast = root.TryGetProperty("is_last", out var ilProp) && ilProp.GetBoolean();
+                    if (MatchActiveDownloadSession(dlTransferId) is null)
+                    {
+                        if (!isLast && !string.IsNullOrEmpty(dlTransferId))
+                        {
+                            MarkTransferCancelled(dlTransferId);
+                            SendTransferCancelToHost(dlTransferId);
+                        }
+                        break;
+                    }
                     var b64 = root.TryGetProperty("chunk_b64", out var bProp) ? bProp.GetString() ?? "" : "";
                     var offset = root.TryGetProperty("offset", out var oProp) ? oProp.GetInt64() : 0;
                     var totalSize = root.TryGetProperty("total_size", out var tsProp) ? tsProp.GetInt64() : 1;
-                    var isLast = root.TryGetProperty("is_last", out var ilProp) && ilProp.GetBoolean();
 
                     var chunkRawBytes = !string.IsNullOrEmpty(b64) ? Convert.FromBase64String(b64) : Array.Empty<byte>();
-                    string? completedDestPath = null;
-                    bool matchedDownload = false;
-
-                    lock (_downloadSync)
-                    {
-                        if (!string.IsNullOrEmpty(_activeDownloadTransferId) &&
-                            (string.IsNullOrEmpty(dlTransferId) || string.Equals(dlTransferId, _activeDownloadTransferId, StringComparison.Ordinal)))
-                        {
-                            matchedDownload = true;
-                            if (chunkRawBytes.Length > 0 && _downloadStream != null)
-                            {
-                                if (_downloadStream.Position != offset)
-                                    _downloadStream.Seek(offset, System.IO.SeekOrigin.Begin);
-                                _downloadStream.Write(chunkRawBytes, 0, chunkRawBytes.Length);
-                            }
-
-                            if (isLast)
-                            {
-                                _activeDownloadTransferId = null;
-                                try { _downloadStream?.Dispose(); } catch { }
-                                _downloadStream = null;
-                                completedDestPath = _downloadDestPath;
-                            }
-                        }
-                    }
-
-                    if (!matchedDownload)
-                        break;
-
-                    if (chunkRawBytes.Length > 0)
-                    {
-                        var doneBytes = offset + chunkRawBytes.Length;
-                        var percent = totalSize > 0 ? (int)(doneBytes * 100 / totalSize) : 100;
-                        long nowTick = Environment.TickCount64;
-                        if (isLast || nowTick - _lastDownloadUiTick >= 50)
-                        {
-                            _lastDownloadUiTick = nowTick;
-                            _ = Dispatcher.InvokeAsync(() =>
-                            {
-                                TransferProgressBar.Value = Math.Min(100, Math.Max(0, percent));
-                                LblTransferStatus.Text = $"Baixando... {percent}% ({FormatBytes(doneBytes)} de {FormatBytes(totalSize)})";
-                            });
-                        }
-                    }
-
-                    if (isLast && completedDestPath != null)
-                    {
-                        Dispatcher.Invoke(() =>
-                        {
-                            TransferProgressBar.Value = 100;
-                            LblTransferStatus.Text = "Download concluído com sucesso!";
-                            MessageBox.Show($"Arquivo salvo com sucesso em:\n{completedDestPath}", "Download Concluído", MessageBoxButton.OK, MessageBoxImage.Information);
-                        });
-                    }
+                    EnqueueDownloadChunkBlocking(dlTransferId, offset, totalSize, isLast, chunkRawBytes);
                     break;
 
                 case "error":
                     var msg = root.TryGetProperty("message", out var mErr) ? mErr.GetString() : "Erro desconhecido";
+                    if (_isReconnectingSession)
+                    {
+                        _reconnectAttemptTcs?.TrySetResult(new ReconnectAttemptResult(ReconnectOutcome.TransientError, msg));
+                        break;
+                    }
                     if (_isReconnectingWithPassword)
                     {
                         _isReconnectingWithPassword = false;
@@ -1562,7 +2609,21 @@ public partial class AcessoRemotoViewerWindow : Window
                     }
                     _ = Dispatcher.InvokeAsync(async () =>
                     {
-                        await EndSessionAndCloseAsync(displayMessageToTechnician: msg);
+                        if (_isClosingSession)
+                            return;
+
+                        if (_wasSessionEverAccepted || _isSessionAccepted)
+                        {
+                            await StartAutomaticReconnectAsync(_ws, initialReason: msg);
+                        }
+                        else if (DisconnectedCard.Visibility != Visibility.Visible)
+                        {
+                            ShowConnectionDroppedOverlay(msg);
+                        }
+                        else
+                        {
+                            await EndSessionAndCloseAsync(displayMessageToTechnician: msg);
+                        }
                     });
                     break;
 
@@ -1570,17 +2631,678 @@ public partial class AcessoRemotoViewerWindow : Window
                     var endMsg = root.TryGetProperty("message", out var mEnded) ? mEnded.GetString() : "A sessão remota foi finalizada pelo cliente.";
                     if (_isReconnectingWithPassword)
                         break;
+                    _sessionEndedByRemoteUser = true;
+                    if (_isReconnectingSession && _reconnectAttemptTcs?.TrySetResult(new ReconnectAttemptResult(ReconnectOutcome.EndedByUser, endMsg)) == true)
+                        break;
+                    _reconnectAttemptTcs?.TrySetResult(new ReconnectAttemptResult(ReconnectOutcome.EndedByUser, endMsg));
                     _ = Dispatcher.InvokeAsync(async () =>
                     {
-                        var wasWaiting = WaitingCard.Visibility == Visibility.Visible;
-                        await EndSessionAndCloseAsync(
-                            reason: endMsg,
-                            displayMessageToTechnician: wasWaiting ? (endMsg ?? "A solicitação de acesso remoto foi recusada pelo utilizador.") : null);
+                        if (_isClosingSession)
+                            return;
+
+                        var wasWaiting = WaitingCard.Visibility == Visibility.Visible && !_wasSessionEverAccepted;
+                        if (wasWaiting)
+                        {
+                            await EndSessionAndCloseAsync(
+                                reason: endMsg,
+                                displayMessageToTechnician: endMsg ?? "A solicitação de acesso remoto foi recusada pelo utilizador.");
+                        }
+                        else
+                        {
+                            ShowEndedByUserOverlay(endMsg);
+                        }
                     });
                     break;
             }
         }
         catch { }
+    }
+
+    private bool IsTransferCancelled(string? transferId) =>
+        !string.IsNullOrEmpty(transferId) && _cancelledTransferIds.ContainsKey(transferId);
+
+    private void MarkTransferCancelled(string? transferId)
+    {
+        if (string.IsNullOrEmpty(transferId))
+            return;
+
+        long now = Environment.TickCount64;
+        if (_cancelledTransferIds.Count > 512)
+        {
+            foreach (var kv in _cancelledTransferIds)
+            {
+                if (now - kv.Value > 60_000)
+                    _cancelledTransferIds.TryRemove(kv.Key, out _);
+            }
+        }
+
+        _cancelledTransferIds[transferId] = now;
+    }
+
+    private void SendTransferCancelToHost(string? transferId, string? remotePath = null)
+    {
+        if (!_isConnected || (string.IsNullOrEmpty(transferId) && string.IsNullOrEmpty(remotePath)))
+            return;
+
+        // Envia pelo canal principal para resposta instantânea, sem esperar fila de chunks
+        SendJson(new
+        {
+            type = AcessoRemotoProtocol.TypeFsTransferCancel,
+            transfer_id = string.IsNullOrEmpty(transferId) ? null : transferId,
+            remote_path = string.IsNullOrEmpty(remotePath) ? null : remotePath
+        });
+    }
+
+    private void HandleIncomingTransferCancel(string? transferId)
+    {
+        if (string.IsNullOrEmpty(transferId))
+            return;
+
+        MarkTransferCancelled(transferId);
+        _transferFlowController.CancelTransfer(transferId);
+
+        if (_activeOutgoingTransferCts.TryRemove(transferId, out var outgoingCts))
+        {
+            try { outgoingCts.Cancel(); } catch { }
+        }
+
+        if (_viewerClipboardPullStreams.TryRemove(transferId, out var pullStream))
+        {
+            pullStream.Cancel("Transferência cancelada pelo computador remoto.", suppressCancelCallback: true);
+            pullStream.Dispose();
+        }
+
+        if (_viewerClipboardPullScopes.TryRemove(transferId, out var clipScope))
+        {
+            try { clipScope.Dispose(); } catch { }
+        }
+
+        CancelActiveDownloadSession(expectedTransferId: transferId, deletePartialFile: true, notifyRemoteCancel: false);
+    }
+
+    private void UpdateTransferCancelButtonsUi()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(UpdateTransferCancelButtonsUi);
+            return;
+        }
+
+        bool hasActiveDownload;
+        lock (_downloadSync)
+        {
+            hasActiveDownload = _activeDownloadSession is not null;
+        }
+        bool hasActiveUpload = _isBatchUploading;
+
+        if (BtnCancelTransfer != null)
+            BtnCancelTransfer.Visibility = (hasActiveDownload || hasActiveUpload) ? Visibility.Visible : Visibility.Collapsed;
+        if (BtnCancelToastTransfer != null)
+            BtnCancelToastTransfer.Visibility = hasActiveUpload && _toastVisualMode == TransferToastVisualMode.Uploading
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+    }
+
+    private void BtnCancelTransfer_Click(object sender, RoutedEventArgs e)
+    {
+        bool cancelledSomething = false;
+
+        if (TryCancelActiveDownloadSession(expectedTransferId: null, deletePartialFile: true, notifyRemoteCancel: true, cancelledByUser: true, out _))
+        {
+            cancelledSomething = true;
+        }
+
+        var uploadCts = Volatile.Read(ref _activeBatchUploadCts);
+        if (uploadCts is not null)
+        {
+            cancelledSomething = true;
+            var activeTid = Volatile.Read(ref _activeUploadTransferId);
+            var activeRemotePath = Volatile.Read(ref _activeUploadRemotePath);
+            MarkTransferCancelled(activeTid);
+            _transferFlowController.CancelTransfer(activeTid);
+            try { uploadCts.Cancel(); } catch { }
+            SendTransferCancelToHost(activeTid, activeRemotePath);
+        }
+
+        if (cancelledSomething)
+        {
+            Interlocked.Exchange(ref _pendingDownloadProgressUi, null);
+            TransferProgressBar.Value = 0;
+            LblTransferStatus.Text = "Transferência cancelada.";
+        }
+
+        UpdateTransferCancelButtonsUi();
+    }
+
+    private async Task ProcessBinaryFileChunkPacketAsync(byte[] packetBuffer, int packetLength, CancellationToken ct)
+    {
+        if (!AcessoRemotoProtocol.TryParseBinaryFileChunkPacketSlice(
+                packetBuffer.AsSpan(0, packetLength),
+                out byte subType,
+                out bool isLast,
+                out _,
+                out _,
+                out long offset,
+                out long totalSize,
+                out _,
+                out string transferId,
+                out _,
+                out int payloadOffset,
+                out int payloadLength))
+        {
+            return;
+        }
+
+        if (IsTransferCancelled(transferId))
+            return;
+
+        if (subType == AcessoRemotoProtocol.FileSubTypeDownload)
+        {
+            if (MatchActiveDownloadSession(transferId) is null)
+            {
+                if (!isLast && !string.IsNullOrEmpty(transferId) && !IsTransferCancelled(transferId))
+                {
+                    MarkTransferCancelled(transferId);
+                    SendTransferCancelToHost(transferId);
+                }
+                return;
+            }
+
+            await EnqueueDownloadChunkAsync(
+                transferId,
+                offset,
+                totalSize,
+                isLast,
+                payloadLength > 0 ? new ReadOnlyMemory<byte>(packetBuffer, payloadOffset, payloadLength) : ReadOnlyMemory<byte>.Empty,
+                ct).ConfigureAwait(false);
+        }
+        else if (subType == AcessoRemotoProtocol.FileSubTypeClipboard)
+        {
+            if (!string.IsNullOrEmpty(transferId))
+            {
+                if (_viewerClipboardPullStreams.TryGetValue(transferId, out var pullStream))
+                {
+                    var payloadMem = payloadLength > 0
+                        ? new ReadOnlyMemory<byte>(packetBuffer, payloadOffset, payloadLength)
+                        : ReadOnlyMemory<byte>.Empty;
+                    bool pushed = await pullStream.PushChunkAsync(payloadMem, offset + payloadLength, isLast, ct).ConfigureAwait(false);
+                    if (isLast || !pushed)
+                    {
+                        _viewerClipboardPullStreams.TryRemove(transferId, out _);
+                        if (_viewerClipboardPullScopes.TryRemove(transferId, out var clipScope))
+                            clipScope.Dispose();
+                    }
+                }
+                else if (!isLast && !IsTransferCancelled(transferId))
+                {
+                    // Stream de clipboard já encerrado/cancelado: garante que o Host pare imediatamente
+                    MarkTransferCancelled(transferId);
+                    SendTransferCancelToHost(transferId);
+                }
+            }
+        }
+    }
+
+    private DownloadWriteSession? MatchActiveDownloadSession(string? dlTransferId)
+    {
+        lock (_downloadSync)
+        {
+            var session = _activeDownloadSession;
+            if (session is null)
+                return null;
+            if (string.IsNullOrEmpty(dlTransferId) || string.Equals(dlTransferId, session.TransferId, StringComparison.Ordinal))
+                return session;
+            return null;
+        }
+    }
+
+    private async Task EnqueueDownloadChunkAsync(
+        string? dlTransferId,
+        long offset,
+        long totalSize,
+        bool isLast,
+        ReadOnlyMemory<byte> chunkRawBytes,
+        CancellationToken ct)
+    {
+        var session = MatchActiveDownloadSession(dlTransferId);
+        if (session is null)
+            return;
+
+        byte[]? rented = null;
+        int len = chunkRawBytes.Length;
+        if (len > 0)
+        {
+            rented = ArrayPool<byte>.Shared.Rent(len);
+            chunkRawBytes.Span.CopyTo(rented);
+        }
+
+        var item = new DownloadChunkWriteItem(offset, totalSize, isLast, rented, len);
+        if (session.Channel.Writer.TryWrite(item))
+            return;
+
+        try
+        {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, session.Token);
+            await session.Channel.Writer.WriteAsync(item, linkedCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private void EnqueueDownloadChunkBlocking(string? dlTransferId, long offset, long totalSize, bool isLast, ReadOnlySpan<byte> chunkRawBytes)
+    {
+        var session = MatchActiveDownloadSession(dlTransferId);
+        if (session is null)
+            return;
+
+        byte[]? rented = null;
+        int len = chunkRawBytes.Length;
+        if (len > 0)
+        {
+            rented = ArrayPool<byte>.Shared.Rent(len);
+            chunkRawBytes.CopyTo(rented);
+        }
+
+        var item = new DownloadChunkWriteItem(offset, totalSize, isLast, rented, len);
+        if (session.Channel.Writer.TryWrite(item))
+            return;
+
+        try
+        {
+            session.Channel.Writer.WriteAsync(item, session.Token).AsTask().GetAwaiter().GetResult();
+        }
+        catch
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private bool CancelActiveDownloadSession(
+        string? expectedTransferId = null,
+        bool deletePartialFile = true,
+        bool notifyRemoteCancel = false)
+    {
+        return TryCancelActiveDownloadSession(expectedTransferId, deletePartialFile, notifyRemoteCancel, cancelledByUser: false, out _);
+    }
+
+    private bool TryCancelActiveDownloadSession(
+        string? expectedTransferId,
+        bool deletePartialFile,
+        bool notifyRemoteCancel,
+        bool cancelledByUser,
+        out Task? writerTask)
+    {
+        DownloadWriteSession? sessionToCancel = null;
+        lock (_downloadSync)
+        {
+            if (_activeDownloadSession is not null &&
+                (string.IsNullOrEmpty(expectedTransferId) ||
+                 string.Equals(expectedTransferId, _activeDownloadSession.TransferId, StringComparison.Ordinal)))
+            {
+                sessionToCancel = _activeDownloadSession;
+                _activeDownloadSession = null;
+            }
+        }
+
+        if (sessionToCancel is null)
+        {
+            writerTask = null;
+            return false;
+        }
+
+        if (cancelledByUser)
+            sessionToCancel.CancelledByUser = true;
+
+        MarkTransferCancelled(sessionToCancel.TransferId);
+        writerTask = sessionToCancel.WriterTask;
+        sessionToCancel.Channel.Writer.TryComplete();
+        sessionToCancel.Cancel();
+
+        if (notifyRemoteCancel)
+        {
+            SendTransferCancelToHost(sessionToCancel.TransferId);
+        }
+
+        if (deletePartialFile && !string.IsNullOrEmpty(sessionToCancel.PartPath))
+        {
+            var partPath = sessionToCancel.PartPath;
+            var pendingWriter = writerTask;
+            if (pendingWriter is not null)
+            {
+                _ = pendingWriter.ContinueWith(_ =>
+                {
+                    AcessoRemotoFileSystem.TryDeleteFileQuietly(partPath);
+                }, TaskScheduler.Default);
+            }
+            else
+            {
+                AcessoRemotoFileSystem.TryDeleteFileQuietly(partPath);
+            }
+        }
+
+        return true;
+    }
+
+    private async Task RunDownloadWriterLoopAsync(DownloadWriteSession session)
+    {
+        const long maxPreallocateBytes = 8L * 1024 * 1024 * 1024;
+        bool preallocated = false;
+        bool completedNormally = false;
+        string? writeError = null;
+        var ct = session.Token;
+
+        try
+        {
+            await foreach (var item in session.Channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                try
+                {
+                    if (!preallocated && item.TotalSize > AcessoRemotoProtocol.DedicatedFileChunkSize && item.TotalSize <= maxPreallocateBytes)
+                    {
+                        try
+                        {
+                            session.Stream.SetLength(item.TotalSize);
+                            if (session.Stream.Position != 0)
+                                session.Stream.Seek(0, SeekOrigin.Begin);
+                        }
+                        catch
+                        {
+                        }
+                        preallocated = true;
+                    }
+
+                    if (item.Length > 0 && item.RentedBuffer is not null)
+                    {
+                        if (session.Stream.Position != item.Offset)
+                            session.Stream.Seek(item.Offset, SeekOrigin.Begin);
+                        await session.Stream.WriteAsync(new ReadOnlyMemory<byte>(item.RentedBuffer, 0, item.Length), ct).ConfigureAwait(false);
+                    }
+
+                    long doneBytes = item.Offset + item.Length;
+
+                    if (item.IsLast)
+                    {
+                        if (session.Stream.Length != doneBytes)
+                            session.Stream.SetLength(doneBytes);
+                        await session.Stream.FlushAsync(ct).ConfigureAwait(false);
+                        completedNormally = true;
+                    }
+
+                    SendFileAckIfSupported(AcessoRemotoProtocol.FileSubTypeDownload, doneBytes, session.TransferId);
+
+                    if (item.IsLast)
+                        break;
+
+                    if (item.Length > 0)
+                    {
+                        var percent = item.TotalSize > 0 ? (int)(doneBytes * 100 / item.TotalSize) : 100;
+                        long nowTick = Environment.TickCount64;
+                        if (nowTick - Interlocked.Read(ref _lastDownloadUiTick) >= 80)
+                        {
+                            Interlocked.Exchange(ref _lastDownloadUiTick, nowTick);
+                            Interlocked.Exchange(ref _pendingDownloadProgressUi, new DownloadProgressUiSnapshot(percent, doneBytes, item.TotalSize));
+                            if (Interlocked.CompareExchange(ref _downloadProgressUiScheduled, 1, 0) == 0)
+                            {
+                                _ = Dispatcher.InvokeAsync(ApplyPendingDownloadProgressUi, System.Windows.Threading.DispatcherPriority.Background);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (item.RentedBuffer is not null)
+                        ArrayPool<byte>.Shared.Return(item.RentedBuffer);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            writeError = ex.Message;
+        }
+        finally
+        {
+            session.Channel.Writer.TryComplete();
+            while (session.Channel.Reader.TryRead(out var leftover))
+            {
+                if (leftover.RentedBuffer is not null)
+                    ArrayPool<byte>.Shared.Return(leftover.RentedBuffer);
+            }
+
+            // Fecha o handle do arquivo temporário .sistecpart ANTES de renomear ou apagar
+            try { session.Stream.Dispose(); } catch { }
+            try { session.FlowScope?.Dispose(); } catch { }
+
+            lock (_downloadSync)
+            {
+                if (ReferenceEquals(_activeDownloadSession, session))
+                    _activeDownloadSession = null;
+            }
+
+            bool wasCancelled = session.CancelledByUser || ct.IsCancellationRequested;
+            if (completedNormally && wasCancelled)
+            {
+                completedNormally = false;
+            }
+
+            session.DisposeCts();
+
+            if (completedNormally && !string.Equals(session.PartPath, session.DestPath, StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    File.Move(session.PartPath, session.DestPath, overwrite: true);
+                }
+                catch (Exception ex)
+                {
+                    completedNormally = false;
+                    writeError = ex.Message;
+                    AcessoRemotoFileSystem.TryDeleteFileQuietly(session.PartPath);
+                }
+            }
+            else if (!completedNormally)
+            {
+                // Apaga automaticamente o arquivo temporário .sistecpart se a sessão cair, fechar ou cancelar antes do isLast
+                AcessoRemotoFileSystem.TryDeleteFileQuietly(session.PartPath);
+            }
+
+            if (completedNormally)
+            {
+                Interlocked.Exchange(ref _pendingDownloadProgressUi, null);
+                var finalPath = session.DestPath;
+                _ = Dispatcher.InvokeAsync(() =>
+                {
+                    if (_isClosingSession)
+                        return;
+                    UpdateTransferCancelButtonsUi();
+                    TransferProgressBar.Value = 100;
+                    LblTransferStatus.Text = "Download concluído com sucesso!";
+                    MessageBox.Show($"Arquivo salvo com sucesso em:\n{finalPath}", "Download Concluído", MessageBoxButton.OK, MessageBoxImage.Information);
+                });
+            }
+            else if (writeError is not null)
+            {
+                var errCopy = writeError;
+                _ = Dispatcher.InvokeAsync(() =>
+                {
+                    if (_isClosingSession)
+                        return;
+                    UpdateTransferCancelButtonsUi();
+                    TransferProgressBar.Value = 0;
+                    LblTransferStatus.Text = $"Falha ao gravar arquivo: {errCopy}";
+                    MessageBox.Show($"Falha ao gravar arquivo no disco:\n{errCopy}", "Erro de Transferência", MessageBoxButton.OK, MessageBoxImage.Error);
+                });
+            }
+            else
+            {
+                bool byUser = session.CancelledByUser;
+                _ = Dispatcher.InvokeAsync(() =>
+                {
+                    if (_isClosingSession)
+                        return;
+                    UpdateTransferCancelButtonsUi();
+                    if (byUser)
+                    {
+                        TransferProgressBar.Value = 0;
+                        LblTransferStatus.Text = "Download cancelado.";
+                    }
+                });
+            }
+        }
+    }
+
+    private void ApplyPendingDownloadProgressUi()
+    {
+        Interlocked.Exchange(ref _downloadProgressUiScheduled, 0);
+        var snap = Interlocked.Exchange(ref _pendingDownloadProgressUi, null);
+        if (snap == null || !_isConnected)
+            return;
+
+        TransferProgressBar.Value = Math.Min(100, Math.Max(0, snap.Percent));
+        LblTransferStatus.Text = $"Baixando... {snap.Percent}% ({FormatBytes(snap.DoneBytes)} de {FormatBytes(snap.TotalBytes)})";
+
+        if (Volatile.Read(ref _pendingDownloadProgressUi) != null &&
+            Interlocked.CompareExchange(ref _downloadProgressUiScheduled, 1, 0) == 0)
+        {
+            _ = Dispatcher.InvokeAsync(ApplyPendingDownloadProgressUi, System.Windows.Threading.DispatcherPriority.Background);
+        }
+    }
+
+    private void DecodeFullFramePacket(byte[] buffer, int length)
+    {
+        if (length < 9 || buffer[0] != OpFrame) return;
+
+        int w = (int)BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(1, 4));
+        int h = (int)BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(5, 4));
+        if (w <= 0 || h <= 0) return;
+
+        using var jpegStream = new MemoryStream(buffer, 9, length - 9, writable: false);
+        var bmp = new BitmapImage();
+        bmp.BeginInit();
+        bmp.CacheOption = BitmapCacheOption.OnLoad;
+        bmp.StreamSource = jpegStream;
+        bmp.EndInit();
+        bmp.Freeze();
+
+        byte[]? rentedBgraPixels = null;
+        int outW = w;
+        int outH = h;
+        if (_hostSupportsTiles)
+        {
+            var formatted = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+            formatted.Freeze();
+            outW = formatted.PixelWidth;
+            outH = formatted.PixelHeight;
+            int stride = outW * 4;
+            int byteCount = stride * outH;
+            rentedBgraPixels = ArrayPool<byte>.Shared.Rent(byteCount);
+            try
+            {
+                formatted.CopyPixels(rentedBgraPixels, stride, 0);
+            }
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(rentedBgraPixels);
+                throw;
+            }
+        }
+
+        Interlocked.Increment(ref _frameGeneration);
+        var replacedFrame = Interlocked.Exchange(ref _pendingFrame, new PendingVideoFrame(rentedBgraPixels == null ? bmp : null, rentedBgraPixels, outW, outH));
+        if (replacedFrame?.RentedBgraBuffer is not null)
+        {
+            ArrayPool<byte>.Shared.Return(replacedFrame.RentedBgraBuffer);
+        }
+        if (Interlocked.CompareExchange(ref _frameRenderScheduled, 1, 0) == 0)
+        {
+            _ = Dispatcher.InvokeAsync(RenderPendingVideoFrame, System.Windows.Threading.DispatcherPriority.Render);
+        }
+    }
+
+    private void DecodeDirtyTilesPacket(byte[] buffer, int length)
+    {
+        // Header: [0x04][W (4B)][H (4B)][TileCount (2B)] = 11 bytes
+        if (length < 11 || buffer[0] != AcessoRemotoProtocol.OpFrameTiles) return;
+
+        int w = (int)BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(1, 4));
+        int h = (int)BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(5, 4));
+        int tileCount = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(9, 2));
+        if (w <= 0 || h <= 0 || tileCount <= 0) return;
+
+        long generation = Volatile.Read(ref _frameGeneration);
+        var decodedTiles = new List<DecodedTile>(tileCount);
+        int pos = 11;
+        for (int i = 0; i < tileCount; i++)
+        {
+            if (pos + 12 > length) break;
+            int tx = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(pos, 2));
+            int ty = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(pos + 2, 2));
+            int tw = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(pos + 4, 2));
+            int th = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(pos + 6, 2));
+            int jpegLen = (int)BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(pos + 8, 4));
+            pos += 12;
+
+            if (jpegLen <= 0 || pos + jpegLen > length) break;
+
+            using var ms = new MemoryStream(buffer, pos, jpegLen, writable: false);
+            var tileBmp = new BitmapImage();
+            tileBmp.BeginInit();
+            tileBmp.CacheOption = BitmapCacheOption.OnLoad;
+            tileBmp.StreamSource = ms;
+            tileBmp.EndInit();
+            tileBmp.Freeze();
+
+            var formatted = new FormatConvertedBitmap(tileBmp, PixelFormats.Bgra32, null, 0);
+            formatted.Freeze();
+            int stride = tw * 4;
+            var pixels = new byte[stride * th];
+            formatted.CopyPixels(pixels, stride, 0);
+            decodedTiles.Add(new DecodedTile(tx, ty, tw, th, pixels));
+            pos += jpegLen;
+        }
+
+        if (decodedTiles.Count > 0)
+        {
+            _ = Dispatcher.InvokeAsync(() => ApplyDirtyTiles(w, h, decodedTiles, generation), System.Windows.Threading.DispatcherPriority.Render);
+        }
+    }
+
+    private void ApplyDirtyTiles(int w, int h, List<DecodedTile> tiles, long generation)
+    {
+        if (!_isConnected || generation != Volatile.Read(ref _frameGeneration)) return;
+
+        MarkSessionAccepted();
+        if (DisconnectedCard.Visibility != Visibility.Collapsed)
+            DisconnectedCard.Visibility = Visibility.Collapsed;
+
+        if (_tileCanvasBitmap == null || _tileCanvasWidth != w || _tileCanvasHeight != h)
+        {
+            _tileCanvasBitmap = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgra32, null);
+            _tileCanvasWidth = w;
+            _tileCanvasHeight = h;
+        }
+
+        for (int i = 0; i < tiles.Count; i++)
+        {
+            var t = tiles[i];
+            if (t.X + t.Width <= w && t.Y + t.Height <= h)
+            {
+                _tileCanvasBitmap.WritePixels(new Int32Rect(t.X, t.Y, t.Width, t.Height), t.BgraPixels, t.Width * 4, 0);
+            }
+        }
+
+        if (!ReferenceEquals(ImgRemoteScreen.Source, _tileCanvasBitmap))
+            ImgRemoteScreen.Source = _tileCanvasBitmap;
+
+        _remoteWidth = w;
+        _remoteHeight = h;
+        UpdateFpsAndCursorVisual();
     }
 
     private void ProcessBinaryPacket(byte[] buffer, int length)
@@ -1590,24 +3312,11 @@ public partial class AcessoRemotoViewerWindow : Window
 
         if (opcode == OpFrame)
         {
-            if (length < 9) return;
-
-            uint w = BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(1, 4));
-            uint h = BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(5, 4));
-
-            using var jpegStream = new MemoryStream(buffer, 9, length - 9, writable: false);
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.StreamSource = jpegStream;
-            bmp.EndInit();
-            bmp.Freeze();
-
-            Interlocked.Exchange(ref _pendingFrame, new PendingVideoFrame(bmp, (int)w, (int)h));
-            if (Interlocked.CompareExchange(ref _frameRenderScheduled, 1, 0) == 0)
-            {
-                _ = Dispatcher.InvokeAsync(RenderPendingVideoFrame, System.Windows.Threading.DispatcherPriority.Render);
-            }
+            DecodeFullFramePacket(buffer, length);
+        }
+        else if (opcode == AcessoRemotoProtocol.OpFrameTiles)
+        {
+            DecodeDirtyTilesPacket(buffer, length);
         }
         else if (opcode == OpCursor)
         {
@@ -1622,17 +3331,56 @@ public partial class AcessoRemotoViewerWindow : Window
     {
         Interlocked.Exchange(ref _frameRenderScheduled, 0);
         var frame = Interlocked.Exchange(ref _pendingFrame, null);
-        if (frame == null || !_isConnected)
+        if (frame == null)
             return;
 
-        MarkSessionAccepted();
-        if (DisconnectedCard.Visibility != Visibility.Collapsed)
-            DisconnectedCard.Visibility = Visibility.Collapsed;
+        try
+        {
+            if (!_isConnected)
+                return;
 
-        ImgRemoteScreen.Source = frame.Bitmap;
-        _remoteWidth = frame.Width;
-        _remoteHeight = frame.Height;
+            MarkSessionAccepted();
+            if (DisconnectedCard.Visibility != Visibility.Collapsed)
+                DisconnectedCard.Visibility = Visibility.Collapsed;
 
+            if (frame.RentedBgraBuffer != null)
+            {
+                if (_tileCanvasBitmap == null || _tileCanvasWidth != frame.Width || _tileCanvasHeight != frame.Height)
+                {
+                    _tileCanvasBitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
+                    _tileCanvasWidth = frame.Width;
+                    _tileCanvasHeight = frame.Height;
+                }
+                _tileCanvasBitmap.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.RentedBgraBuffer, frame.Width * 4, 0);
+                if (!ReferenceEquals(ImgRemoteScreen.Source, _tileCanvasBitmap))
+                    ImgRemoteScreen.Source = _tileCanvasBitmap;
+            }
+            else if (frame.Bitmap != null)
+            {
+                ImgRemoteScreen.Source = frame.Bitmap;
+            }
+
+            _remoteWidth = frame.Width;
+            _remoteHeight = frame.Height;
+            UpdateFpsAndCursorVisual();
+        }
+        finally
+        {
+            if (frame.RentedBgraBuffer != null)
+            {
+                ArrayPool<byte>.Shared.Return(frame.RentedBgraBuffer);
+            }
+        }
+
+        if (Volatile.Read(ref _pendingFrame) != null &&
+            Interlocked.CompareExchange(ref _frameRenderScheduled, 1, 0) == 0)
+        {
+            _ = Dispatcher.InvokeAsync(RenderPendingVideoFrame, System.Windows.Threading.DispatcherPriority.Render);
+        }
+    }
+
+    private void UpdateFpsAndCursorVisual()
+    {
         _frameCount++;
         var elapsed = (DateTime.UtcNow - _lastFpsCheck).TotalSeconds;
         if (elapsed >= 1.0)
@@ -1651,17 +3399,13 @@ public partial class AcessoRemotoViewerWindow : Window
         {
             ClientCursorContainer.Visibility = Visibility.Collapsed;
         }
-
-        if (Volatile.Read(ref _pendingFrame) != null &&
-            Interlocked.CompareExchange(ref _frameRenderScheduled, 1, 0) == 0)
-        {
-            _ = Dispatcher.InvokeAsync(RenderPendingVideoFrame, System.Windows.Threading.DispatcherPriority.Render);
-        }
     }
 
     private async void BtnDisconnect_Click(object sender, RoutedEventArgs e)
     {
         _isReconnectingWithPassword = false;
+        _isReconnectingSession = false;
+        try { _reconnectCts?.Cancel(); } catch { }
         _waitingAuthTcs?.TrySetCanceled();
         await EndSessionAndCloseAsync("Desconectado pelo técnico.", displayMessageToTechnician: null);
     }
@@ -1669,7 +3413,13 @@ public partial class AcessoRemotoViewerWindow : Window
     private void MarkSessionAccepted(bool unattended = false)
     {
         _isReconnectingWithPassword = false;
+        _isReconnectingSession = false;
+        _isConnectionOverlayTerminal = false;
+        _sessionEndedByRemoteUser = false;
+        _wasSessionEverAccepted = true;
         _waitingAuthTcs?.TrySetResult((true, null));
+        HideConnectionOverlay();
+        _reconnectAttemptTcs?.TrySetResult(new ReconnectAttemptResult(ReconnectOutcome.Succeeded));
         bool wasAccepted = _isSessionAccepted;
         _isSessionAccepted = true;
         SetConnectionState(connected: true, sessionAccepted: true);
@@ -1687,12 +3437,43 @@ public partial class AcessoRemotoViewerWindow : Window
 
         if (!wasAccepted)
         {
-            var initialPath = string.IsNullOrWhiteSpace(_currentRemotePath) ? "C:\\" : _currentRemotePath;
-            _ = Task.Run(async () =>
+            if (!_selectedVideoQualityAuto || _selectedVideoFps > 0)
             {
-                await EnsureFileChannelConnectedAsync().ConfigureAwait(false);
-                await SendFileJsonAsync(new { type = "fs_list", path = initialPath }).ConfigureAwait(false);
-            });
+                SendCurrentVideoSettings();
+            }
+
+            SendCurrentAudioSettings();
+            UpdateAudioUi();
+
+            _hasReceivedLatencyPong = false;
+            _hasReceivedBinaryPong = false;
+            _useJsonLatencyFallback = false;
+            Interlocked.Exchange(ref _pongSequence, 0);
+            if (LatencyBadge != null)
+            {
+                LatencyBadge.Visibility = Visibility.Visible;
+                UpdateLatencyUi(null);
+            }
+            if (_ws != null && _cts != null)
+            {
+                StartLatencyMonitorLoop(_ws, _cts.Token);
+            }
+
+            _initialFilesLoaded = false;
+            if (ViewFiles.Visibility == Visibility.Visible)
+            {
+                _initialFilesLoaded = true;
+                var initialPath = string.IsNullOrWhiteSpace(_currentRemotePath) ? "C:\\" : _currentRemotePath;
+                _ = Task.Run(async () =>
+                {
+                    await EnsureFileChannelConnectedAsync().ConfigureAwait(false);
+                    await SendFileJsonAsync(new { type = "fs_list", path = initialPath }).ConfigureAwait(false);
+                });
+            }
+            else
+            {
+                _ = EnsureFileChannelConnectedAsync();
+            }
         }
         else
         {
@@ -1977,23 +3758,27 @@ public partial class AcessoRemotoViewerWindow : Window
         try
         {
             await Task.Delay(150, newCts.Token);
-            await newWs.ConnectAsync(new Uri(serverUrl), newCts.Token);
-
-            var (techName, techAvatar) = GetEffectiveTechnicianInfo();
-
-            var authPayload = JsonSerializer.Serialize(new
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(newCts.Token))
             {
-                type = "connect_viewer",
-                target_id = targetId,
-                password = pwd,
-                technician_name = techName,
-                technician_avatar = techAvatar
-            });
+                connectCts.CancelAfter(TimeSpan.FromSeconds(15));
+                await newWs.ConnectAsync(new Uri(serverUrl), connectCts.Token);
 
-            var authBytes = Encoding.UTF8.GetBytes(authPayload);
-            await newWs.SendAsync(new ArraySegment<byte>(authBytes), WebSocketMessageType.Text, true, newCts.Token);
+                var (techName, techAvatar) = GetEffectiveTechnicianInfo();
 
-            _ = Task.Run(() => ReceiveLoopAsync(newWs, newCts.Token));
+                var authPayload = JsonSerializer.Serialize(new
+                {
+                    type = "connect_viewer",
+                    target_id = targetId,
+                    password = pwd,
+                    technician_name = techName,
+                    technician_avatar = techAvatar
+                });
+
+                var authBytes = Encoding.UTF8.GetBytes(authPayload);
+                await newWs.SendAsync(new ArraySegment<byte>(authBytes), WebSocketMessageType.Text, true, connectCts.Token);
+            }
+
+            StartReceiveAndDecodeLoops(newWs, newCts.Token);
         }
         catch (Exception ex)
         {
@@ -2046,23 +3831,27 @@ public partial class AcessoRemotoViewerWindow : Window
         try
         {
             await Task.Delay(150, newCts.Token);
-            await newWs.ConnectAsync(new Uri(serverUrl), newCts.Token);
-
-            var (techName, techAvatar) = GetEffectiveTechnicianInfo();
-
-            var authPayload = JsonSerializer.Serialize(new
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(newCts.Token))
             {
-                type = "connect_viewer",
-                target_id = targetId,
-                password = "",
-                technician_name = techName,
-                technician_avatar = techAvatar
-            });
+                connectCts.CancelAfter(TimeSpan.FromSeconds(15));
+                await newWs.ConnectAsync(new Uri(serverUrl), connectCts.Token);
 
-            var authBytes = Encoding.UTF8.GetBytes(authPayload);
-            await newWs.SendAsync(new ArraySegment<byte>(authBytes), WebSocketMessageType.Text, true, newCts.Token);
+                var (techName, techAvatar) = GetEffectiveTechnicianInfo();
 
-            _ = Task.Run(() => ReceiveLoopAsync(newWs, newCts.Token));
+                var authPayload = JsonSerializer.Serialize(new
+                {
+                    type = "connect_viewer",
+                    target_id = targetId,
+                    password = "",
+                    technician_name = techName,
+                    technician_avatar = techAvatar
+                });
+
+                var authBytes = Encoding.UTF8.GetBytes(authPayload);
+                await newWs.SendAsync(new ArraySegment<byte>(authBytes), WebSocketMessageType.Text, true, connectCts.Token);
+            }
+
+            StartReceiveAndDecodeLoops(newWs, newCts.Token);
         }
         catch { }
     }
@@ -2074,6 +3863,8 @@ public partial class AcessoRemotoViewerWindow : Window
         if (_isClosingSession) return;
         _isClosingSession = true;
         _isReconnectingWithPassword = false;
+        _isReconnectingSession = false;
+        try { _reconnectCts?.Cancel(); } catch { }
         _waitingAuthTcs?.TrySetCanceled();
 
         GlpiLoginWindow.CloseActiveInstance();
@@ -2310,22 +4101,100 @@ public partial class AcessoRemotoViewerWindow : Window
 
     private void DisconnectInternal()
     {
+        CleanupTransportForOverlay(clearRemoteScreen: true);
+        HideConnectionOverlay();
+        _fileItems.Clear();
+        PnlDrives.Children.Clear();
+        if (LblItemsCount != null) LblItemsCount.Text = "0 itens";
+    }
+
+    private void CleanupTransportForOverlay(bool clearRemoteScreen)
+    {
         _isConnected = false;
         _isSessionAccepted = false;
         _hostSupportsAutoExtract = false;
+        _hostSupportsTiles = false;
+        _hostSupportsBinaryFiles = false;
+        _hostSupportsFileFlowControl = false;
+        _hostSupportsVideoSettings = false;
+        _hostSupportsAudio = false;
+        _hostAudioAvailable = true;
+        _hostAudioStatusMessage = null;
+        _hasMonitorsListCapabilityInfo = false;
+        _hostAppliedVideoStatusText = null;
+        DisposeAudioPlayer();
+        UpdateAudioUi();
         _isBatchUploading = false;
         _isInputBlocked = false;
         _sessionToken = null;
-        Interlocked.Exchange(ref _latestMouseMovePacket, null);
-        Interlocked.Exchange(ref _pendingFrame, null);
-        Interlocked.Exchange(ref _frameRenderScheduled, 0);
-        CloseFileChannelInternal();
-        lock (_downloadSync)
+        _hasReceivedLatencyPong = false;
+        _hasReceivedBinaryPong = false;
+        _useJsonLatencyFallback = false;
+        Interlocked.Exchange(ref _pongSequence, 0);
+        Interlocked.Exchange(ref _latencyLoopStarted, 0);
+        Interlocked.Exchange(ref _pendingToastProgress, null);
+        Interlocked.Exchange(ref _toastProgressScheduled, 0);
+        Interlocked.Exchange(ref _pendingDownloadProgressUi, null);
+        Interlocked.Exchange(ref _downloadProgressUiScheduled, 0);
+        _toastVisualMode = TransferToastVisualMode.None;
+        Interlocked.Exchange(ref _lastObservedActiveTransferCount, 0);
+        var prevFallbackCh = Interlocked.Exchange(ref _mainFallbackFileChannel, null);
+        prevFallbackCh?.Writer.TryComplete();
+        Interlocked.Exchange(ref _mainFallbackQueuedBinaryChunks, 0);
+        Interlocked.Exchange(ref _mainFallbackQueuedJsonChunks, 0);
+        _transferFlowController.Reset();
+        if (LatencyBadge != null)
         {
-            _activeDownloadTransferId = null;
-            try { _downloadStream?.Dispose(); } catch { }
-            _downloadStream = null;
+            LatencyBadge.Visibility = Visibility.Collapsed;
+            UpdateLatencyUi(null);
         }
+        lock (_mouseMoveLock)
+        {
+            _hasPendingMouseMove = false;
+        }
+        Interlocked.Exchange(ref _latestMouseMovePacket, null);
+        var stalePendingFrame = Interlocked.Exchange(ref _pendingFrame, null);
+        if (stalePendingFrame?.RentedBgraBuffer is not null)
+        {
+            ArrayPool<byte>.Shared.Return(stalePendingFrame.RentedBgraBuffer);
+        }
+        Interlocked.Exchange(ref _frameRenderScheduled, 0);
+        ClearRawFrameBuffers();
+        if (clearRemoteScreen)
+        {
+            _tileCanvasBitmap = null;
+            _tileCanvasWidth = 0;
+            _tileCanvasHeight = 0;
+        }
+        CloseFileChannelInternal();
+        var activeUploadCts = Interlocked.Exchange(ref _activeBatchUploadCts, null);
+        if (activeUploadCts is not null)
+        {
+            try { activeUploadCts.Cancel(); } catch { }
+        }
+        Volatile.Write(ref _activeUploadTransferId, null);
+        Volatile.Write(ref _activeUploadRemotePath, null);
+        foreach (var kv in _activeOutgoingTransferCts)
+        {
+            if (_activeOutgoingTransferCts.TryRemove(kv.Key, out var tCts))
+            {
+                try { tCts.Cancel(); } catch { }
+            }
+        }
+        _cancelledTransferIds.Clear();
+        if (TryCancelActiveDownloadSession(expectedTransferId: null, deletePartialFile: true, notifyRemoteCancel: false, cancelledByUser: false, out var pendingDownloadWriter) &&
+            _isClosingSession &&
+            pendingDownloadWriter is not null)
+        {
+            // Ao fechar a janela durante um download, aguarda brevemente o fechamento do FileStream e exclusão do .sistecpart
+            try { pendingDownloadWriter.Wait(300); } catch { }
+        }
+        foreach (var kv in _viewerClipboardPullScopes)
+        {
+            if (_viewerClipboardPullScopes.TryRemove(kv.Key, out var clipScope))
+                clipScope.Dispose();
+        }
+        ReleaseRemoteModifierKeys();
         SetTechnicianInputBlockedByClient(false);
         _lastRemoteCursorState = null;
         ApplyTechnicianCursor(RemoteCursorType.Arrow);
@@ -2333,6 +4202,12 @@ public partial class AcessoRemotoViewerWindow : Window
             ClientCursorContainer.Visibility = Visibility.Collapsed;
         if (ScreenTransferToast != null)
             ScreenTransferToast.Visibility = Visibility.Collapsed;
+        if (BtnCancelTransfer != null)
+            BtnCancelTransfer.Visibility = Visibility.Collapsed;
+        if (BtnCancelToastTransfer != null)
+            BtnCancelToastTransfer.Visibility = Visibility.Collapsed;
+        if (PopupVideoQuality != null)
+            PopupVideoQuality.IsOpen = false;
         if (DropOverlay != null)
             DropOverlay.Visibility = Visibility.Collapsed;
         if (DropFilesOverlay != null)
@@ -2343,28 +4218,380 @@ public partial class AcessoRemotoViewerWindow : Window
         foreach (var kv in _viewerClipboardPullStreams)
         {
             if (_viewerClipboardPullStreams.TryRemove(kv.Key, out var ps))
-                ps.PushChunk(Array.Empty<byte>(), true, "Sessão remota encerrada durante a transferência.");
+            {
+                ps.Cancel("Sessão remota encerrada durante a transferência.", suppressCancelCallback: true);
+                ps.Dispose();
+            }
+        }
+
+        var prevToastHideCts = Interlocked.Exchange(ref _toastHideCts, null);
+        if (prevToastHideCts != null)
+        {
+            try { prevToastHideCts.Cancel(); } catch { }
+            try { prevToastHideCts.Dispose(); } catch { }
         }
 
         try
         {
-            _toastHideCts?.Cancel();
             _cts?.Cancel();
             _ws?.Dispose();
-            _downloadStream?.Dispose();
         }
         catch { }
 
         _ws = null;
         _cts = null;
-        _downloadStream = null;
 
-        SetConnectionState(connected: false, sessionAccepted: false);
-        SetChatOpen(false);
-        ImgRemoteScreen.Source = null;
-        _fileItems.Clear();
-        PnlDrives.Children.Clear();
-        if (LblItemsCount != null) LblItemsCount.Text = "0 itens";
+        SetConnectionState(connected: false, connecting: _isReconnectingSession, sessionAccepted: false);
+        if (clearRemoteScreen)
+        {
+            SetChatOpen(false);
+            ImgRemoteScreen.Source = null;
+        }
+    }
+
+    private void ShowReconnectingOverlay(int attempt, int maxAttempts, int remainingWindowSeconds, string? detail = null)
+    {
+        CurrentConnectionOverlayState = ConnectionOverlayState.Reconnecting;
+        _isConnectionOverlayTerminal = false;
+        if (ConnectionStatusOverlay == null)
+            return;
+
+        StatusDot.Fill = LatencyModerateBrush;
+        LblStatusText.Text = "Reconectando...";
+
+        ConnOverlayCircle.Fill = LatencyModerateBrush;
+        ConnOverlayPulse.Stroke = LatencyModerateBrush;
+        ConnOverlayPulse.Visibility = Visibility.Visible;
+        ConnOverlayIconPath.Data = System.Windows.Media.Geometry.Parse("M 21,12 A 9,9 0 1 1 18.36,5.64 L 21,3 V 9 H 15");
+        LblConnOverlayTitle.Text = "Tentando reconectar...";
+        LblConnOverlayMessage.Text = "A conexão durante o acesso remoto foi interrompida. Tentando restabelecer automaticamente.";
+        string prefix = maxAttempts > 0
+            ? $"Tentativa {attempt} de {maxAttempts}"
+            : $"Tentativa {attempt} ({Math.Max(0, remainingWindowSeconds)}s restantes)";
+        LblConnOverlayDetail.Text = string.IsNullOrWhiteSpace(detail)
+            ? $"{prefix}..."
+            : $"{prefix} • {detail}";
+        BtnConnOverlayRetry.Visibility = Visibility.Collapsed;
+        BtnConnOverlayClose.Content = "Cancelar e fechar";
+        ConnectionStatusOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void ShowReconnectingConsentWaitingOverlay(int remainingConsentSeconds)
+    {
+        CurrentConnectionOverlayState = ConnectionOverlayState.Reconnecting;
+        _isConnectionOverlayTerminal = false;
+        if (ConnectionStatusOverlay == null)
+            return;
+
+        StatusDot.Fill = LatencyModerateBrush;
+        LblStatusText.Text = "Aguardando autorização do usuário na máquina remota...";
+
+        ConnOverlayCircle.Fill = LatencyModerateBrush;
+        ConnOverlayPulse.Stroke = LatencyModerateBrush;
+        ConnOverlayPulse.Visibility = Visibility.Visible;
+        ConnOverlayIconPath.Data = System.Windows.Media.Geometry.Parse("M 12,8 V 12 L 15,15 M 21,12 A 9,9 0 1 1 3,12 A 9,9 0 0 1 21,12 Z");
+        LblConnOverlayTitle.Text = "Solicitação enviada!";
+        LblConnOverlayMessage.Text = "O computador remoto voltou a ficar online e recebeu o pedido de conexão. Aguardando o usuário aceitar.";
+        LblConnOverlayDetail.Text = $"Aguardando resposta do usuário ({Math.Max(0, remainingConsentSeconds)}s restantes)...";
+        BtnConnOverlayRetry.Visibility = Visibility.Collapsed;
+        BtnConnOverlayClose.Content = "Cancelar e fechar";
+        ConnectionStatusOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void ShowConnectionDroppedOverlay(string? reason = null)
+    {
+        _isReconnectingSession = false;
+        _isConnectionOverlayTerminal = true;
+        CleanupTransportForOverlay(clearRemoteScreen: false);
+        CurrentConnectionOverlayState = ConnectionOverlayState.ConnectionDropped;
+
+        StatusDot.Fill = LatencyHighBrush;
+        LblStatusText.Text = "Queda na conexão";
+
+        if (ConnectionStatusOverlay == null)
+            return;
+
+        ConnOverlayPulse.Visibility = Visibility.Collapsed;
+        ConnOverlayCircle.Fill = LatencyHighBrush;
+        ConnOverlayIconPath.Data = System.Windows.Media.Geometry.Parse("M 12,9 V 13 M 12,17 H 12.01 M 10.29,3.86 L 1.82,18 A 2,2 0 0 0 3.53,21 H 20.47 A 2,2 0 0 0 22.18,18 L 13.71,3.86 A 2,2 0 0 0 10.29,3.86 Z");
+        LblConnOverlayTitle.Text = "Queda na conexão remota";
+        LblConnOverlayMessage.Text = "Houve uma queda na conexão com o computador remoto e não foi possível manter a sessão ativa.";
+        LblConnOverlayDetail.Text = !string.IsNullOrWhiteSpace(reason)
+            ? reason
+            : "Verifique a rede e se o SistecHub permanece ativo no computador remoto.";
+        BtnConnOverlayRetry.Content = "Tentar reconectar";
+        BtnConnOverlayRetry.Visibility = string.IsNullOrWhiteSpace(_connectedServerUrl) || string.IsNullOrWhiteSpace(_connectedTargetId)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        BtnConnOverlayClose.Content = "Fechar";
+        ConnectionStatusOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void ShowEndedByUserOverlay(string? endMsg = null)
+    {
+        _isReconnectingSession = false;
+        _isConnectionOverlayTerminal = true;
+        CleanupTransportForOverlay(clearRemoteScreen: false);
+        CurrentConnectionOverlayState = ConnectionOverlayState.EndedByUser;
+
+        StatusDot.Fill = OverlaySlateBrush;
+        LblStatusText.Text = "Finalizada pelo usuário";
+
+        if (ConnectionStatusOverlay == null)
+            return;
+
+        ConnOverlayPulse.Visibility = Visibility.Collapsed;
+        ConnOverlayCircle.Fill = OverlayIndigoBrush;
+        ConnOverlayIconPath.Data = System.Windows.Media.Geometry.Parse("M 18.36,6.64 A 9,9 0 1 1 5.64,6.64 M 12,2 V 12");
+        LblConnOverlayTitle.Text = "Conexão finalizada pelo usuário";
+        LblConnOverlayMessage.Text = "O usuário na máquina remota encerrou a sessão de acesso remoto.";
+        LblConnOverlayDetail.Text = !string.IsNullOrWhiteSpace(endMsg)
+            ? endMsg
+            : "A sessão remota foi finalizada pelo cliente.";
+        BtnConnOverlayRetry.Content = "Conectar novamente";
+        BtnConnOverlayRetry.Visibility = string.IsNullOrWhiteSpace(_connectedServerUrl) || string.IsNullOrWhiteSpace(_connectedTargetId)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        BtnConnOverlayClose.Content = "Fechar";
+        ConnectionStatusOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void HideConnectionOverlay()
+    {
+        CurrentConnectionOverlayState = ConnectionOverlayState.Hidden;
+        if (ConnectionStatusOverlay != null)
+        {
+            ConnectionStatusOverlay.Visibility = Visibility.Collapsed;
+        }
+        if (ConnOverlayPulse != null)
+        {
+            ConnOverlayPulse.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private async Task StartAutomaticReconnectAsync(ClientWebSocket? droppedWs, string? initialReason = null, bool isManualRetry = false)
+    {
+        if (_isClosingSession || _isReconnectingSession)
+            return;
+        if (!isManualRetry && _sessionEndedByRemoteUser)
+            return;
+
+        var serverUrl = string.IsNullOrWhiteSpace(_connectedServerUrl) ? TxtServerUrl.Text.Trim() : _connectedServerUrl;
+        var targetId = string.IsNullOrWhiteSpace(_connectedTargetId) ? TxtTargetId.Text.Trim().Replace(" ", "") : _connectedTargetId;
+        var password = string.IsNullOrEmpty(_connectedPassword) ? TxtPassword.Password.Trim() : _connectedPassword;
+
+        if (string.IsNullOrWhiteSpace(serverUrl) || string.IsNullOrWhiteSpace(targetId))
+        {
+            ShowConnectionDroppedOverlay(initialReason);
+            return;
+        }
+
+        _isReconnectingSession = true;
+        _sessionEndedByRemoteUser = false;
+        _isConnectionOverlayTerminal = false;
+        CleanupTransportForOverlay(clearRemoteScreen: false);
+
+        try { _reconnectCts?.Cancel(); } catch { }
+        try { _reconnectCts?.Dispose(); } catch { }
+        var reconnectCts = new CancellationTokenSource();
+        _reconnectCts = reconnectCts;
+        var ct = reconnectCts.Token;
+
+        int maxAttempts = MaxReconnectAttempts > 0 ? MaxReconnectAttempts : 0;
+        int windowMs = ReconnectWindowMs > 0 ? ReconnectWindowMs : 60000;
+        var windowDeadlineUtc = DateTime.UtcNow.AddMilliseconds(windowMs);
+        string? lastError = initialReason;
+
+        try
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                if (ct.IsCancellationRequested || _isClosingSession || _sessionEndedByRemoteUser)
+                    return;
+
+                if (maxAttempts > 0 && attempt > maxAttempts)
+                    break;
+
+                if (attempt > 1 && DateTime.UtcNow >= windowDeadlineUtc)
+                    break;
+
+                int remainingWindowSec = Math.Max(0, (int)Math.Ceiling((windowDeadlineUtc - DateTime.UtcNow).TotalSeconds));
+                ShowReconnectingOverlay(attempt, maxAttempts, remainingWindowSec, attempt == 1 ? null : lastError);
+
+                var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var attemptWs = new ClientWebSocket();
+                attemptWs.Options.KeepAliveInterval = TimeSpan.FromSeconds(10);
+                var attemptTcs = new TaskCompletionSource<ReconnectAttemptResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var pendingConsentTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                _reconnectAttemptTcs = attemptTcs;
+                _reconnectPendingConsentTcs = pendingConsentTcs;
+                _cts = attemptCts;
+                _ws = attemptWs;
+
+                bool timedOutWaitingConsent = false;
+
+                try
+                {
+                    using (var connectTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(attemptCts.Token))
+                    {
+                        connectTimeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+                        await attemptWs.ConnectAsync(new Uri(serverUrl), connectTimeoutCts.Token);
+
+                        var (techName, techAvatar) = GetEffectiveTechnicianInfo();
+                        var authPayload = JsonSerializer.Serialize(new
+                        {
+                            type = "connect_viewer",
+                            target_id = targetId,
+                            password = password,
+                            technician_name = techName,
+                            technician_avatar = techAvatar
+                        });
+                        var authBytes = Encoding.UTF8.GetBytes(authPayload);
+                        await attemptWs.SendAsync(new ArraySegment<byte>(authBytes), WebSocketMessageType.Text, true, connectTimeoutCts.Token);
+                    }
+
+                    StartReceiveAndDecodeLoops(attemptWs, attemptCts.Token);
+
+                    var handshakeTimeoutMs = ReconnectAttemptIntervalMs > 0 ? Math.Max(1500, ReconnectAttemptIntervalMs * 4) : 8000;
+                    var completed = await Task.WhenAny(attemptTcs.Task, pendingConsentTcs.Task, Task.Delay(handshakeTimeoutMs, ct));
+
+                    if (completed == pendingConsentTcs.Task && !attemptTcs.Task.IsCompleted)
+                    {
+                        int consentWaitMs = Math.Max(1000, ReconnectConsentTimeoutMs);
+                        var consentDeadlineUtc = DateTime.UtcNow.AddMilliseconds(consentWaitMs);
+                        while (!attemptTcs.Task.IsCompleted && !ct.IsCancellationRequested && !_isClosingSession)
+                        {
+                            var remainingConsent = consentDeadlineUtc - DateTime.UtcNow;
+                            if (remainingConsent <= TimeSpan.Zero)
+                            {
+                                timedOutWaitingConsent = true;
+                                lastError = "O usuário remoto não respondeu à solicitação de acesso dentro do tempo limite.";
+                                break;
+                            }
+
+                            int remSec = Math.Max(1, (int)Math.Ceiling(remainingConsent.TotalSeconds));
+                            _ = Dispatcher.InvokeAsync(() =>
+                            {
+                                if (_isReconnectingSession && CurrentConnectionOverlayState == ConnectionOverlayState.Reconnecting)
+                                    ShowReconnectingConsentWaitingOverlay(remSec);
+                            });
+
+                            int stepMs = (int)Math.Min(1000, Math.Max(50, remainingConsent.TotalMilliseconds));
+                            var stepCompleted = await Task.WhenAny(attemptTcs.Task, Task.Delay(stepMs, ct));
+                            if (stepCompleted == attemptTcs.Task)
+                                break;
+                        }
+                    }
+                    else if (completed != attemptTcs.Task)
+                    {
+                        lastError = "Tempo limite ao aguardar resposta do computador remoto.";
+                    }
+
+                    if (attemptTcs.Task.IsCompleted)
+                    {
+                        var outcome = await attemptTcs.Task;
+                        if (outcome.Outcome == ReconnectOutcome.Succeeded)
+                        {
+                            _isReconnectingSession = false;
+                            return;
+                        }
+                        if (outcome.Outcome == ReconnectOutcome.EndedByUser)
+                        {
+                            ShowEndedByUserOverlay(outcome.Message);
+                            return;
+                        }
+                        if (outcome.Outcome == ReconnectOutcome.AuthFailed)
+                        {
+                            ShowConnectionDroppedOverlay(outcome.Message);
+                            return;
+                        }
+                        if (!string.IsNullOrWhiteSpace(outcome.Message))
+                        {
+                            lastError = outcome.Message;
+                        }
+                    }
+                    else
+                    {
+                        lastError = "Tempo limite ao aguardar resposta do computador remoto.";
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested || _isClosingSession)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex.Message;
+                }
+
+                try
+                {
+                    if (attemptWs.State == WebSocketState.Open)
+                    {
+                        var payload = JsonSerializer.Serialize(new
+                        {
+                            type = "session_ended",
+                            message = "Tentativa de reconexão encerrada."
+                        });
+                        var bytes = Encoding.UTF8.GetBytes(payload);
+                        using var sendCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                        await attemptWs.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, sendCts.Token);
+                    }
+                }
+                catch { }
+                try { attemptCts.Cancel(); } catch { }
+                try { attemptWs.Dispose(); } catch { }
+                if (ReferenceEquals(_ws, attemptWs))
+                    _ws = null;
+                if (ReferenceEquals(_cts, attemptCts))
+                    _cts = null;
+
+                if (timedOutWaitingConsent)
+                    break;
+
+                if (maxAttempts > 0 && attempt >= maxAttempts)
+                    break;
+
+                if (DateTime.UtcNow >= windowDeadlineUtc)
+                    break;
+
+                int delayMs = ReconnectAttemptIntervalMs > 0 ? ReconnectAttemptIntervalMs : 1500;
+                await Task.Delay(delayMs, ct);
+            }
+
+            if (!_isClosingSession && !_sessionEndedByRemoteUser)
+            {
+                ShowConnectionDroppedOverlay(lastError);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            _reconnectAttemptTcs = null;
+            _reconnectPendingConsentTcs = null;
+            if (!ReferenceEquals(_reconnectCts, reconnectCts))
+            {
+                try { reconnectCts.Dispose(); } catch { }
+            }
+        }
+    }
+
+    private async void BtnConnOverlayRetry_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isClosingSession || _isReconnectingSession)
+            return;
+
+        await StartAutomaticReconnectAsync(droppedWs: null, initialReason: null, isManualRetry: true);
+    }
+
+    private async void BtnConnOverlayClose_Click(object sender, RoutedEventArgs e)
+    {
+        _isReconnectingSession = false;
+        try { _reconnectCts?.Cancel(); } catch { }
+        await EndSessionAndCloseAsync("Sessão encerrada pelo técnico.", displayMessageToTechnician: null);
     }
 
     protected override void OnClosing(CancelEventArgs e)
@@ -2374,6 +4601,8 @@ public partial class AcessoRemotoViewerWindow : Window
         {
             _isClosingSession = true;
             _isReconnectingWithPassword = false;
+            _isReconnectingSession = false;
+            try { _reconnectCts?.Cancel(); } catch { }
             _waitingAuthTcs?.TrySetCanceled();
             try
             {
@@ -2407,6 +4636,10 @@ public partial class AcessoRemotoViewerWindow : Window
         BtnDisconnect.IsEnabled = connected || connecting;
         BtnBlockInput.IsEnabled = connected && sessionAccepted;
         MenuQuickActions.IsEnabled = connected && sessionAccepted;
+        if (BtnVideoQuality != null)
+            BtnVideoQuality.IsEnabled = connected && sessionAccepted;
+        if (BtnToggleAudio != null)
+            BtnToggleAudio.IsEnabled = connected && sessionAccepted;
         PnlMonitors.IsEnabled = connected && sessionAccepted;
         TxtServerUrl.IsEnabled = !connected && !connecting;
         TxtTargetId.IsEnabled = !connected && !connecting;
@@ -2472,12 +4705,67 @@ public partial class AcessoRemotoViewerWindow : Window
         var coords = GetNormalizedCoordinates(e);
         if (!coords.HasValue) return;
 
-        var packet = new byte[10];
-        packet[0] = OpInput;
-        packet[1] = InputMouseMove;
-        BinaryPrimitives.WriteSingleBigEndian(packet.AsSpan(2, 4), coords.Value.normX);
-        BinaryPrimitives.WriteSingleBigEndian(packet.AsSpan(6, 4), coords.Value.normY);
-        SendInputPacket(packet);
+        long now = Environment.TickCount64;
+        long last = Volatile.Read(ref _lastMouseMoveDispatchTick);
+        if (now - last >= 16)
+        {
+            Volatile.Write(ref _lastMouseMoveDispatchTick, now);
+            var packet = new byte[10];
+            packet[0] = OpInput;
+            packet[1] = InputMouseMove;
+            BinaryPrimitives.WriteSingleBigEndian(packet.AsSpan(2, 4), coords.Value.normX);
+            BinaryPrimitives.WriteSingleBigEndian(packet.AsSpan(6, 4), coords.Value.normY);
+            SendInputPacket(packet);
+            return;
+        }
+
+        lock (_mouseMoveLock)
+        {
+            _pendingMouseMoveX = coords.Value.normX;
+            _pendingMouseMoveY = coords.Value.normY;
+            _hasPendingMouseMove = true;
+        }
+
+        if (Interlocked.CompareExchange(ref _mouseMoveFlushScheduled, 1, 0) == 0)
+        {
+            _ = FlushCoalescedMouseMoveAsync();
+        }
+    }
+
+    private async Task FlushCoalescedMouseMoveAsync()
+    {
+        try
+        {
+            await Task.Delay(16).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _mouseMoveFlushScheduled, 0);
+        }
+
+        float nx = 0, ny = 0;
+        bool hasMove;
+        lock (_mouseMoveLock)
+        {
+            hasMove = _hasPendingMouseMove;
+            if (hasMove)
+            {
+                nx = _pendingMouseMoveX;
+                ny = _pendingMouseMoveY;
+                _hasPendingMouseMove = false;
+            }
+        }
+
+        if (hasMove)
+        {
+            var packet = new byte[10];
+            packet[0] = OpInput;
+            packet[1] = InputMouseMove;
+            BinaryPrimitives.WriteSingleBigEndian(packet.AsSpan(2, 4), nx);
+            BinaryPrimitives.WriteSingleBigEndian(packet.AsSpan(6, 4), ny);
+            Volatile.Write(ref _lastMouseMoveDispatchTick, Environment.TickCount64);
+            await SendInputPacketAsync(packet).ConfigureAwait(false);
+        }
     }
 
     private void ImgRemoteScreen_MouseDown(object sender, MouseButtonEventArgs e)
@@ -2550,6 +4838,7 @@ public partial class AcessoRemotoViewerWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (ConnectionStatusOverlay.Visibility == Visibility.Visible) return;
         if (!_isConnected || ViewScreen.Visibility != Visibility.Visible || _isTechnicianBlockedByClient) return;
         if (TxtChatMessage.IsFocused || TxtCurrentPath.IsFocused || TxtServerUrl.IsFocused || TxtTargetId.IsFocused || TxtPassword.IsFocused ||
             PwdWaitingPassword.IsFocused || PwdWaitingPassword.IsKeyboardFocused ||
@@ -2596,6 +4885,7 @@ public partial class AcessoRemotoViewerWindow : Window
 
     private void Window_PreviewKeyUp(object sender, KeyEventArgs e)
     {
+        if (ConnectionStatusOverlay.Visibility == Visibility.Visible) return;
         if (!_isConnected || ViewScreen.Visibility != Visibility.Visible || WaitingCard.Visibility == Visibility.Visible || _isTechnicianBlockedByClient) return;
         if (TxtChatMessage.IsFocused || TxtCurrentPath.IsFocused || TxtServerUrl.IsFocused || TxtTargetId.IsFocused || TxtPassword.IsFocused ||
             PwdWaitingPassword.IsFocused || PwdWaitingPassword.IsKeyboardFocused ||
@@ -2675,8 +4965,24 @@ public partial class AcessoRemotoViewerWindow : Window
             return null;
 
         string transferId = Guid.NewGuid().ToString("N");
-        var pullStream = new RemoteClipboardPullStream(item.Size);
+        var pullStream = new RemoteClipboardPullStream(
+            item.Size,
+            onChunkConsumed: ackedOffset => SendFileAckIfSupported(
+                AcessoRemotoProtocol.FileSubTypeClipboard,
+                ackedOffset,
+                transferId),
+            onCancelled: () =>
+            {
+                MarkTransferCancelled(transferId);
+                _viewerClipboardPullStreams.TryRemove(transferId, out _);
+                if (_viewerClipboardPullScopes.TryRemove(transferId, out var clipScope))
+                {
+                    try { clipScope.Dispose(); } catch { }
+                }
+                SendTransferCancelToHost(transferId);
+            });
         _viewerClipboardPullStreams[transferId] = pullStream;
+        _viewerClipboardPullScopes[transferId] = _transferFlowController.BeginPassiveTransfer();
 
         _ = Task.Run(async () =>
         {
@@ -2690,6 +4996,21 @@ public partial class AcessoRemotoViewerWindow : Window
 
         return pullStream;
     }
+
+    private static async Task<int> ReadChunkFullAsync(System.IO.FileStream fs, byte[] buffer, int maxBytes, CancellationToken ct)
+    {
+        int totalRead = 0;
+        while (totalRead < maxBytes)
+        {
+            int n = await fs.ReadAsync(buffer.AsMemory(totalRead, maxBytes - totalRead), ct).ConfigureAwait(false);
+            if (n <= 0)
+                break;
+            totalRead += n;
+        }
+        return totalRead;
+    }
+
+    private bool IsFileChannelOpen() => _isFileChannelReady && _wsFile is { State: WebSocketState.Open };
 
     private async Task HandleViewerClipboardFileRequestAsync(int fileIndex, string transferId)
     {
@@ -2709,69 +5030,184 @@ public partial class AcessoRemotoViewerWindow : Window
             return;
         }
 
-        const int chunkSize = AcessoRemotoProtocol.DefaultFileChunkSize;
         long offset = 0;
+        string effectiveTransferId = string.IsNullOrWhiteSpace(transferId) ? Guid.NewGuid().ToString("N") : transferId;
+        if (IsTransferCancelled(effectiveTransferId))
+            return;
+
+        var sessionCt = _cts?.Token ?? CancellationToken.None;
+        using var transferCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
+        _activeOutgoingTransferCts[effectiveTransferId] = transferCts;
+        var ct = transferCts.Token;
+        if (IsTransferCancelled(effectiveTransferId))
+        {
+            _activeOutgoingTransferCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(effectiveTransferId, transferCts));
+            return;
+        }
+
+        using var transferScope = _transferFlowController.BeginTransfer(effectiveTransferId, flowControlEnabled: _hostSupportsFileFlowControl);
 
         try
         {
-            using var fs = new System.IO.FileStream(item.FullPath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite, bufferSize: 64 * 1024, System.IO.FileOptions.SequentialScan);
+            using var fs = new System.IO.FileStream(
+                item.FullPath,
+                System.IO.FileMode.Open,
+                System.IO.FileAccess.Read,
+                System.IO.FileShare.ReadWrite,
+                bufferSize: AcessoRemotoProtocol.DedicatedFileChunkSize,
+                System.IO.FileOptions.Asynchronous | System.IO.FileOptions.SequentialScan);
             long totalSize = fs.Length;
-            byte[] buffer = new byte[chunkSize];
 
             if (totalSize == 0)
             {
                 await SendFileJsonAsync(new
                 {
                     type = AcessoRemotoProtocol.TypeClipboardFileChunk,
-                    transfer_id = transferId,
+                    transfer_id = effectiveTransferId,
                     file_index = fileIndex,
                     offset = 0L,
                     total_size = 0L,
                     chunk_b64 = "",
                     is_last = true
-                }).ConfigureAwait(false);
+                }, ct).ConfigureAwait(false);
                 return;
             }
 
-            while (_isConnected && _ws != null && _ws.State == WebSocketState.Open)
+            byte[] currentBuf = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DedicatedFileChunkSize);
+            byte[] nextBuf = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DedicatedFileChunkSize);
+            Task<int>? pendingReadTask = null;
+
+            try
             {
-                int read = await fs.ReadAsync(buffer.AsMemory(0, chunkSize)).ConfigureAwait(false);
-                bool isLast = read <= 0 || (offset + read) >= totalSize;
-                string b64 = read > 0 ? Convert.ToBase64String(buffer, 0, read) : "";
+                int firstChunkSize = IsFileChannelOpen()
+                    ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                    : AcessoRemotoProtocol.DefaultFileChunkSize;
+                int currentRead = await ReadChunkFullAsync(fs, currentBuf, firstChunkSize, ct).ConfigureAwait(false);
 
-                long sendStart = Stopwatch.GetTimestamp();
-                bool usedFileChannel = await SendFileJsonAsync(new
+                while (_isConnected && _ws != null && _ws.State == WebSocketState.Open && !ct.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId))
                 {
-                    type = AcessoRemotoProtocol.TypeClipboardFileChunk,
-                    transfer_id = transferId,
-                    file_index = fileIndex,
-                    offset = offset,
-                    total_size = totalSize,
-                    chunk_b64 = b64,
-                    is_last = isLast
-                }).ConfigureAwait(false);
-                double sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
+                    bool isLast = currentRead <= 0 || (offset + currentRead) >= totalSize;
+                    long effectiveTotalSize = currentRead <= 0 ? offset : totalSize;
+                    bool hasFileChannel = IsFileChannelOpen();
 
-                offset += Math.Max(0, read);
-                if (isLast)
-                    break;
+                    if (offset > 0 && currentRead > 0)
+                    {
+                        int windowChunkSize = hasFileChannel
+                            ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                            : AcessoRemotoProtocol.DefaultFileChunkSize;
+                        _ = await _transferFlowController.WaitForWindowSlotAsync(effectiveTransferId, offset, hasFileChannel, ct, windowChunkSize).ConfigureAwait(false);
+                        if (_transferFlowController.IsTransferClosedOrTimedOut(effectiveTransferId) ||
+                            ct.IsCancellationRequested ||
+                            IsTransferCancelled(effectiveTransferId))
+                            break;
+                    }
 
-                int paceMs = usedFileChannel
-                    ? (sendMs > 12 ? Math.Clamp((int)(sendMs * 2 / 3), 8, 45) : 6)
-                    : Math.Clamp(Math.Max(14, (int)sendMs), 14, 60);
-                await Task.Delay(paceMs).ConfigureAwait(false);
+                    // No modo reserva (mesmo canal da tela/mouse), cede a vez para inputs/controles.
+                    // No canal dedicado (_wsFile), nunca dorme por causa de movimento de mouse.
+                    if (!hasFileChannel)
+                    {
+                        int yieldWait = 0;
+                        while ((Volatile.Read(ref _pendingInputPackets) > 0 || Volatile.Read(ref _pendingHighPriorityControlWrites) > 0) && _isConnected && yieldWait < 10)
+                        {
+                            await Task.Delay(5, ct).ConfigureAwait(false);
+                            yieldWait++;
+                        }
+                    }
+
+                    // Double-buffering: pré-lê o próximo pedaço enquanto envia o atual.
+                    if (!isLast)
+                    {
+                        int nextChunkSize = IsFileChannelOpen()
+                            ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                            : AcessoRemotoProtocol.DefaultFileChunkSize;
+                        pendingReadTask = ReadChunkFullAsync(fs, nextBuf, nextChunkSize, ct);
+                    }
+
+                    long sendStart = Stopwatch.GetTimestamp();
+                    bool usedFileChannel;
+                    if (_hostSupportsBinaryFiles)
+                    {
+                        var (pktBuf, pktLen) = AcessoRemotoProtocol.RentAndBuildBinaryFileChunkPacket(
+                            AcessoRemotoProtocol.FileSubTypeClipboard,
+                            isLast,
+                            suppressList: false,
+                            autoExtract: false,
+                            offset,
+                            effectiveTotalSize,
+                            fileIndex,
+                            effectiveTransferId,
+                            null,
+                            currentRead > 0 ? currentBuf.AsSpan(0, currentRead) : ReadOnlySpan<byte>.Empty);
+                        try
+                        {
+                            usedFileChannel = await SendFileBinaryAsync(new ReadOnlyMemory<byte>(pktBuf, 0, pktLen), ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(pktBuf);
+                        }
+                    }
+                    else
+                    {
+                        string b64 = currentRead > 0 ? Convert.ToBase64String(currentBuf, 0, currentRead) : "";
+                        usedFileChannel = await SendFileJsonAsync(new
+                        {
+                            type = AcessoRemotoProtocol.TypeClipboardFileChunk,
+                            transfer_id = effectiveTransferId,
+                            file_index = fileIndex,
+                            offset = offset,
+                            total_size = effectiveTotalSize,
+                            chunk_b64 = b64,
+                            is_last = isLast
+                        }, ct).ConfigureAwait(false);
+                    }
+                    double sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
+
+                    offset += Math.Max(0, currentRead);
+                    _transferFlowController.OnChunkSent(effectiveTransferId, offset);
+                    if (isLast)
+                        break;
+
+                    int paceMs = _transferFlowController.ComputeNextChunkDelayMs(usedFileChannel, sendMs);
+                    if (paceMs > 0)
+                        await Task.Delay(paceMs, ct).ConfigureAwait(false);
+
+                    currentRead = await pendingReadTask!.ConfigureAwait(false);
+                    pendingReadTask = null;
+                    (currentBuf, nextBuf) = (nextBuf, currentBuf);
+                }
             }
+            finally
+            {
+                if (pendingReadTask is not null)
+                {
+                    try { await pendingReadTask.ConfigureAwait(false); } catch { }
+                }
+                ArrayPool<byte>.Shared.Return(currentBuf);
+                ArrayPool<byte>.Shared.Return(nextBuf);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Transferência cancelada pelo computador remoto ou sessão encerrada
         }
         catch (Exception ex)
         {
-            await SendFileJsonAsync(new
+            if (!ct.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId))
             {
-                type = AcessoRemotoProtocol.TypeClipboardFileChunk,
-                transfer_id = transferId,
-                file_index = fileIndex,
-                message = ex.Message,
-                is_last = true
-            }).ConfigureAwait(false);
+                await SendFileJsonAsync(new
+                {
+                    type = AcessoRemotoProtocol.TypeClipboardFileChunk,
+                    transfer_id = effectiveTransferId,
+                    file_index = fileIndex,
+                    message = ex.Message,
+                    is_last = true
+                }).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _activeOutgoingTransferCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(effectiveTransferId, transferCts));
         }
     }
 
@@ -2791,45 +5227,64 @@ public partial class AcessoRemotoViewerWindow : Window
         long bytesDone,
         long totalBytes)
     {
-        try
+        var prevHideCts = Interlocked.Exchange(ref _toastHideCts, null);
+        if (prevHideCts != null)
         {
-            _toastHideCts?.Cancel();
-            _toastHideCts = null;
+            try { prevHideCts.Cancel(); } catch { }
+            try { prevHideCts.Dispose(); } catch { }
         }
-        catch { }
 
         int clampedPercent = Math.Clamp(percent, 0, 100);
         string bytesStr = totalBytes > 0
             ? $"{FormatBytes(bytesDone)} de {FormatBytes(totalBytes)}"
             : FormatBytes(bytesDone);
 
-        Dispatcher.InvokeAsync(() =>
+        Interlocked.Exchange(
+            ref _pendingToastProgress,
+            new TransferToastProgressSnapshot(title, fileName, counterText, clampedPercent, bytesStr));
+
+        if (Interlocked.CompareExchange(ref _toastProgressScheduled, 1, 0) == 0)
         {
-            if (!_isConnected) return;
+            _ = Dispatcher.InvokeAsync(ApplyPendingToastProgressUi, System.Windows.Threading.DispatcherPriority.Background);
+        }
+    }
 
-            var accentBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#6366F1"));
-            var borderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#4F46E5"));
-            var percentBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#818CF8"));
+    private void ApplyPendingToastProgressUi()
+    {
+        Interlocked.Exchange(ref _toastProgressScheduled, 0);
+        var snap = Interlocked.Exchange(ref _pendingToastProgress, null);
+        if (snap == null || !_isConnected)
+            return;
 
-            ScreenTransferToast.BorderBrush = borderBrush;
-            ToastIconBadge.Background = accentBrush;
-            ToastIconPath.Data = System.Windows.Media.Geometry.Parse("M 12,17 V 5 M 7,10 L 12,5 L 17,10 M 4,19 H 20");
-            ToastProgressBar.Foreground = accentBrush;
+        if (_toastVisualMode != TransferToastVisualMode.Uploading)
+        {
+            _toastVisualMode = TransferToastVisualMode.Uploading;
+            ScreenTransferToast.BorderBrush = ToastUploadBorderBrush;
+            ToastIconBadge.Background = ToastUploadAccentBrush;
+            ToastIconPath.Data = ToastUploadIconGeometry;
+            ToastProgressBar.Foreground = ToastUploadAccentBrush;
+            LblToastPercent.Foreground = ToastUploadPercentBrush;
+        }
 
-            LblToastTitle.Text = title;
-            LblToastFileName.Text = fileName;
-            LblToastCounter.Text = counterText;
-            ToastProgressBar.Value = clampedPercent;
-            LblToastBytes.Text = bytesStr;
-            LblToastPercent.Text = $"{clampedPercent}%";
-            LblToastPercent.Foreground = percentBrush;
+        LblToastTitle.Text = snap.Title;
+        LblToastFileName.Text = snap.FileName;
+        LblToastCounter.Text = snap.CounterText;
+        ToastProgressBar.Value = snap.ClampedPercent;
+        LblToastBytes.Text = snap.BytesStr;
+        LblToastPercent.Text = $"{snap.ClampedPercent}%";
 
-            if (ScreenTransferToast.Visibility != Visibility.Visible)
-                ScreenTransferToast.Visibility = Visibility.Visible;
+        if (ScreenTransferToast.Visibility != Visibility.Visible)
+            ScreenTransferToast.Visibility = Visibility.Visible;
 
-            TransferProgressBar.Value = clampedPercent;
-            LblTransferStatus.Text = $"{title} {clampedPercent}% ({bytesStr})";
-        });
+        TransferProgressBar.Value = snap.ClampedPercent;
+        LblTransferStatus.Text = $"{snap.Title} {snap.ClampedPercent}% ({snap.BytesStr})";
+        UpdateTransferCancelButtonsUi();
+
+        if (Volatile.Read(ref _pendingToastProgress) != null &&
+            Interlocked.CompareExchange(ref _toastProgressScheduled, 1, 0) == 0)
+        {
+            _ = Dispatcher.InvokeAsync(ApplyPendingToastProgressUi, System.Windows.Threading.DispatcherPriority.Background);
+        }
     }
 
     private void CompleteTransferToast(
@@ -2839,10 +5294,17 @@ public partial class AcessoRemotoViewerWindow : Window
         long totalBytes,
         bool isError = false)
     {
-        try { _toastHideCts?.Cancel(); } catch { }
         var hideCts = new CancellationTokenSource();
-        _toastHideCts = hideCts;
+        var prevHideCts = Interlocked.Exchange(ref _toastHideCts, hideCts);
+        if (prevHideCts != null)
+        {
+            try { prevHideCts.Cancel(); } catch { }
+            try { prevHideCts.Dispose(); } catch { }
+        }
         var token = hideCts.Token;
+
+        // Descarta qualquer atualização de progresso atrasada para não sobrescrever o estado final.
+        Interlocked.Exchange(ref _pendingToastProgress, null);
 
         string bytesStr = FormatBytes(totalBytes);
 
@@ -2850,30 +5312,35 @@ public partial class AcessoRemotoViewerWindow : Window
         {
             if (!_isConnected) return;
 
-            var statusColor = isError ? "#EF4444" : "#10B981";
-            var statusBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(statusColor));
-
-            ScreenTransferToast.BorderBrush = statusBrush;
-            ToastIconBadge.Background = statusBrush;
-            ToastIconPath.Data = System.Windows.Media.Geometry.Parse(
-                isError
-                    ? "M 18,6 L 6,18 M 6,6 L 18,18"
-                    : "M 20,6 L 9,17 L 4,12");
-            ToastProgressBar.Foreground = statusBrush;
+            var targetMode = isError ? TransferToastVisualMode.Error : TransferToastVisualMode.Success;
+            var statusBrush = isError ? ToastErrorBrush : ToastSuccessBrush;
+            if (_toastVisualMode != targetMode)
+            {
+                _toastVisualMode = targetMode;
+                ScreenTransferToast.BorderBrush = statusBrush;
+                ToastIconBadge.Background = statusBrush;
+                ToastIconPath.Data = isError ? ToastErrorIconGeometry : ToastSuccessIconGeometry;
+                ToastProgressBar.Foreground = statusBrush;
+                LblToastPercent.Foreground = statusBrush;
+            }
             ToastProgressBar.Value = isError ? 0 : 100;
 
             LblToastTitle.Text = title;
             LblToastFileName.Text = subtitle;
             LblToastCounter.Text = counterText;
             LblToastBytes.Text = bytesStr;
-            LblToastPercent.Text = isError ? "Falha" : "100%";
-            LblToastPercent.Foreground = statusBrush;
+            LblToastPercent.Text = string.Equals(counterText, "Cancelado", StringComparison.OrdinalIgnoreCase)
+                ? "Cancelado"
+                : (isError ? "Falha" : "100%");
 
             if (ScreenTransferToast.Visibility != Visibility.Visible)
                 ScreenTransferToast.Visibility = Visibility.Visible;
 
             TransferProgressBar.Value = isError ? 0 : 100;
             LblTransferStatus.Text = isError ? $"{title}: {subtitle}" : $"{title} ({bytesStr})";
+            if (BtnCancelToastTransfer != null)
+                BtnCancelToastTransfer.Visibility = Visibility.Collapsed;
+            UpdateTransferCancelButtonsUi();
         });
 
         _ = Task.Run(async () =>
@@ -2986,7 +5453,15 @@ public partial class AcessoRemotoViewerWindow : Window
             normalizedBase += "\\";
 
         bool isFilesTabVisible = ViewFiles.Visibility == Visibility.Visible;
+        using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(_cts?.Token ?? CancellationToken.None);
+        var prevBatchCts = Interlocked.Exchange(ref _activeBatchUploadCts, batchCts);
+        if (prevBatchCts is not null)
+        {
+            try { prevBatchCts.Cancel(); } catch { }
+        }
+        var batchToken = batchCts.Token;
         _isBatchUploading = true;
+        UpdateTransferCancelButtonsUi();
 
         try
         {
@@ -3109,7 +5584,7 @@ public partial class AcessoRemotoViewerWindow : Window
                 // 1. Processa pastas via compactação transparente + extração automática no Host (chegam 100% deszipadas)
                 foreach (var folderItem in foldersForAutoExtract)
                 {
-                    if (!_isConnected) break;
+                    if (!_isConnected || batchToken.IsCancellationRequested) break;
 
                     string? tempZip = null;
                     bool extractedViaZip = false;
@@ -3130,6 +5605,9 @@ public partial class AcessoRemotoViewerWindow : Window
                             tempZip,
                             System.IO.Compression.CompressionLevel.Fastest,
                             includeBaseDirectory: false);
+
+                        if (batchToken.IsCancellationRequested)
+                            break;
 
                         var zipInfo = new System.IO.FileInfo(tempZip);
                         long zipLength = Math.Max(1L, zipInfo.Length);
@@ -3156,7 +5634,8 @@ public partial class AcessoRemotoViewerWindow : Window
                                     pct,
                                     currentTotal,
                                     totalExpectedBytes);
-                            });
+                            },
+                            uploadCt: batchToken);
 
                         if (zipSentOk)
                         {
@@ -3184,7 +5663,7 @@ public partial class AcessoRemotoViewerWindow : Window
                     }
 
                     // Fallback caso algum arquivo da pasta esteja em uso por outro processo durante o ZipFile
-                    if (!extractedViaZip && _isConnected)
+                    if (!extractedViaZip && _isConnected && !batchToken.IsCancellationRequested)
                     {
                         var fallbackFiles = new List<System.IO.FileInfo>();
                         try
@@ -3206,19 +5685,19 @@ public partial class AcessoRemotoViewerWindow : Window
                 // 2. Cria estrutura de diretórios vazios sem disparar re-listagens intermediárias
                 foreach (var remoteDir in emptyDirsToCreate)
                 {
-                    if (!_isConnected) break;
+                    if (!_isConnected || batchToken.IsCancellationRequested) break;
                     await SendFileJsonAsync(new
                     {
                         type = "fs_mkdir",
                         path = remoteDir,
                         suppress_list = true
-                    }).ConfigureAwait(false);
+                    }, batchToken).ConfigureAwait(false);
                     if (expandedFiles.Count == 0 && foldersForAutoExtract.Count == 0)
                         succeededOps++;
                 }
 
-                // 3. Envia arquivos individuais com chunks de 256 KB e feedback visual em tempo real
-                for (int i = 0; i < expandedFiles.Count && _isConnected; i++)
+                // 3. Envia arquivos individuais com chunks de até 256 KB, controle de janela/RTT e feedback visual em tempo real
+                for (int i = 0; i < expandedFiles.Count && _isConnected && !batchToken.IsCancellationRequested; i++)
                 {
                     var fileEntry = expandedFiles[i];
                     int currentFileNumber = completedFilesCount + i + 1;
@@ -3243,14 +5722,15 @@ public partial class AcessoRemotoViewerWindow : Window
                                 pct,
                                 currentTotal,
                                 totalExpectedBytes);
-                        });
+                        },
+                        uploadCt: batchToken);
 
                     if (fileOk)
                     {
                         cumulativeTransferredBytes = baseTransferred + fileEntry.Size;
                         succeededOps++;
                     }
-                    else
+                    else if (!batchToken.IsCancellationRequested)
                     {
                         failedOps++;
                         if (!string.IsNullOrWhiteSpace(fileErr))
@@ -3260,7 +5740,16 @@ public partial class AcessoRemotoViewerWindow : Window
 
                 if (_isConnected)
                 {
-                    if (succeededOps == 0 && failedOps > 0)
+                    if (batchToken.IsCancellationRequested)
+                    {
+                        CompleteTransferToast(
+                            "Transferência cancelada",
+                            "Envio interrompido pelo técnico.",
+                            "Cancelado",
+                            cumulativeTransferredBytes,
+                            isError: true);
+                    }
+                    else if (succeededOps == 0 && failedOps > 0)
                     {
                         CompleteTransferToast(
                             "Erro na transferência",
@@ -3290,6 +5779,18 @@ public partial class AcessoRemotoViewerWindow : Window
                 }
             });
         }
+        catch (OperationCanceledException)
+        {
+            if (_isConnected)
+            {
+                CompleteTransferToast(
+                    "Transferência cancelada",
+                    "Envio interrompido pelo técnico.",
+                    "Cancelado",
+                    0,
+                    isError: true);
+            }
+        }
         catch (Exception ex)
         {
             CompleteTransferToast(
@@ -3301,7 +5802,11 @@ public partial class AcessoRemotoViewerWindow : Window
         }
         finally
         {
+            Interlocked.CompareExchange(ref _activeBatchUploadCts, null, batchCts);
+            Volatile.Write(ref _activeUploadTransferId, null);
+            Volatile.Write(ref _activeUploadRemotePath, null);
             _isBatchUploading = false;
+            UpdateTransferCancelButtonsUi();
             if (_isConnected && _isSessionAccepted &&
                 (refreshFileManagerOnComplete || isFilesTabVisible) &&
                 !string.IsNullOrWhiteSpace(_currentRemotePath))
@@ -3317,20 +5822,39 @@ public partial class AcessoRemotoViewerWindow : Window
         bool suppressList = false,
         bool autoExtract = false,
         string? transferId = null,
-        Action<long, long>? onProgress = null)
+        Action<long, long>? onProgress = null,
+        CancellationToken uploadCt = default)
     {
+        string effectiveTransferId = string.IsNullOrWhiteSpace(transferId) ? Guid.NewGuid().ToString("N") : transferId;
+        using var transferCts = CancellationTokenSource.CreateLinkedTokenSource(_cts?.Token ?? CancellationToken.None, uploadCt);
+        var ct = transferCts.Token;
+        _activeOutgoingTransferCts[effectiveTransferId] = transferCts;
+        Volatile.Write(ref _activeUploadTransferId, effectiveTransferId);
+        Volatile.Write(ref _activeUploadRemotePath, targetRemotePath);
+        bool notifiedCancel = false;
+        bool sentAnyChunk = false;
+
         try
         {
             if (!_isConnected || _ws == null || _ws.State != WebSocketState.Open)
                 return (false, "Conexão encerrada.");
 
+            if (ct.IsCancellationRequested || IsTransferCancelled(effectiveTransferId))
+                return (false, "Transferência cancelada.");
+
             await EnsureFileChannelConnectedAsync().ConfigureAwait(false);
 
-            const int chunkSize = AcessoRemotoProtocol.DefaultFileChunkSize;
-            using var fs = new System.IO.FileStream(localFilePath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite, bufferSize: 64 * 1024, System.IO.FileOptions.SequentialScan);
+            using var transferScope = _transferFlowController.BeginTransfer(effectiveTransferId, flowControlEnabled: _hostSupportsFileFlowControl);
+
+            using var fs = new System.IO.FileStream(
+                localFilePath,
+                System.IO.FileMode.Open,
+                System.IO.FileAccess.Read,
+                System.IO.FileShare.ReadWrite,
+                bufferSize: AcessoRemotoProtocol.DedicatedFileChunkSize,
+                System.IO.FileOptions.Asynchronous | System.IO.FileOptions.SequentialScan);
             long totalSize = fs.Length;
             long offset = 0;
-            byte[] buffer = new byte[chunkSize];
             long lastUiReportTick = 0;
 
             if (totalSize == 0)
@@ -3339,76 +5863,195 @@ public partial class AcessoRemotoViewerWindow : Window
                 {
                     type = "fs_upload_chunk",
                     remote_path = targetRemotePath,
-                    transfer_id = transferId,
+                    transfer_id = effectiveTransferId,
                     offset = 0L,
                     total_size = 0L,
                     chunk_b64 = "",
                     is_last = true,
                     suppress_list = suppressList ? (bool?)true : null,
                     auto_extract = autoExtract ? (bool?)true : null
-                }).ConfigureAwait(false);
+                }, ct).ConfigureAwait(false);
                 onProgress?.Invoke(0L, 0L);
                 return (true, null);
             }
 
             onProgress?.Invoke(0L, totalSize);
 
-            while (offset < totalSize && _isConnected && _ws != null && _ws.State == WebSocketState.Open)
+            byte[] currentBuf = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DedicatedFileChunkSize);
+            byte[] nextBuf = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DedicatedFileChunkSize);
+            Task<int>? pendingReadTask = null;
+            bool finishedCleanly = false;
+
+            try
             {
-                // Prioridade para mouse e teclado: cede a vez se houver inputs aguardando envio
-                int yieldWait = 0;
-                while (Volatile.Read(ref _pendingInputPackets) > 0 && _isConnected && yieldWait < 10)
+                int firstChunkSize = IsFileChannelOpen()
+                    ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                    : AcessoRemotoProtocol.DefaultFileChunkSize;
+                int currentRead = await ReadChunkFullAsync(fs, currentBuf, firstChunkSize, ct).ConfigureAwait(false);
+
+                while (_isConnected && _ws != null && _ws.State == WebSocketState.Open && !ct.IsCancellationRequested && !IsTransferCancelled(effectiveTransferId))
                 {
-                    await Task.Delay(5).ConfigureAwait(false);
-                    yieldWait++;
-                }
+                    bool isLast = currentRead <= 0 || (offset + currentRead) >= totalSize;
+                    long effectiveTotalSize = currentRead <= 0 ? offset : totalSize;
+                    bool hasFileChannel = IsFileChannelOpen();
 
-                int read = await fs.ReadAsync(buffer.AsMemory(0, buffer.Length)).ConfigureAwait(false);
-                if (read <= 0)
-                    break;
+                    if (offset > 0 && currentRead > 0)
+                    {
+                        int windowChunkSize = hasFileChannel
+                            ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                            : AcessoRemotoProtocol.DefaultFileChunkSize;
+                        _ = await _transferFlowController.WaitForWindowSlotAsync(effectiveTransferId, offset, hasFileChannel, ct, windowChunkSize).ConfigureAwait(false);
+                        if (_transferFlowController.IsTransferClosedOrTimedOut(effectiveTransferId) ||
+                            ct.IsCancellationRequested ||
+                            IsTransferCancelled(effectiveTransferId))
+                            break;
+                    }
 
-                bool isLast = (offset + read) >= totalSize;
-                long sendStart = Stopwatch.GetTimestamp();
-                bool usedFileChannel = await SendFileJsonAsync(new
-                {
-                    type = "fs_upload_chunk",
-                    remote_path = targetRemotePath,
-                    transfer_id = transferId,
-                    offset = offset,
-                    total_size = totalSize,
-                    chunk_b64 = Convert.ToBase64String(buffer, 0, read),
-                    is_last = isLast,
-                    suppress_list = suppressList ? (bool?)true : null,
-                    auto_extract = autoExtract ? (bool?)true : null
-                }).ConfigureAwait(false);
-                double sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
+                    // Prioridade para mouse, teclado e ping apenas no modo reserva (mesmo canal da tela).
+                    // No canal dedicado (_wsFile), não aplica Task.Delay por movimento de mouse.
+                    if (!hasFileChannel)
+                    {
+                        int yieldWait = 0;
+                        while ((Volatile.Read(ref _pendingInputPackets) > 0 || Volatile.Read(ref _pendingHighPriorityControlWrites) > 0) && _isConnected && yieldWait < 10)
+                        {
+                            await Task.Delay(5, ct).ConfigureAwait(false);
+                            yieldWait++;
+                        }
+                    }
 
-                offset += read;
+                    // Double-buffering: pré-lê o próximo bloco do disco enquanto o atual é transmitido.
+                    if (!isLast)
+                    {
+                        int nextChunkSize = IsFileChannelOpen()
+                            ? AcessoRemotoProtocol.DedicatedFileChunkSize
+                            : AcessoRemotoProtocol.DefaultFileChunkSize;
+                        pendingReadTask = ReadChunkFullAsync(fs, nextBuf, nextChunkSize, ct);
+                    }
 
-                long nowTick = Environment.TickCount64;
-                if (isLast || nowTick - lastUiReportTick >= 45)
-                {
-                    lastUiReportTick = nowTick;
-                    onProgress?.Invoke(offset, totalSize);
-                }
+                    long sendStart = Stopwatch.GetTimestamp();
+                    bool usedFileChannel;
+                    if (_hostSupportsBinaryFiles)
+                    {
+                        var (pktBuf, pktLen) = AcessoRemotoProtocol.RentAndBuildBinaryFileChunkPacket(
+                            AcessoRemotoProtocol.FileSubTypeUpload,
+                            isLast,
+                            suppressList,
+                            autoExtract,
+                            offset,
+                            effectiveTotalSize,
+                            -1,
+                            effectiveTransferId,
+                            targetRemotePath,
+                            currentRead > 0 ? currentBuf.AsSpan(0, currentRead) : ReadOnlySpan<byte>.Empty);
+                        try
+                        {
+                            usedFileChannel = await SendFileBinaryAsync(new ReadOnlyMemory<byte>(pktBuf, 0, pktLen), ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(pktBuf);
+                        }
+                    }
+                    else
+                    {
+                        usedFileChannel = await SendFileJsonAsync(new
+                        {
+                            type = "fs_upload_chunk",
+                            remote_path = targetRemotePath,
+                            transfer_id = effectiveTransferId,
+                            offset = offset,
+                            total_size = effectiveTotalSize,
+                            chunk_b64 = currentRead > 0 ? Convert.ToBase64String(currentBuf, 0, currentRead) : "",
+                            is_last = isLast,
+                            suppress_list = suppressList ? (bool?)true : null,
+                            auto_extract = autoExtract ? (bool?)true : null
+                        }, ct).ConfigureAwait(false);
+                    }
+                    double sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
+                    if (!_isConnected || _ws == null || _ws.State != WebSocketState.Open)
+                        break;
 
-                if (!isLast)
-                {
-                    int paceMs = usedFileChannel
-                        ? (sendMs > 12 ? Math.Clamp((int)(sendMs * 2 / 3), 8, 45) : 6)
-                        : Math.Clamp(Math.Max(14, (int)sendMs), 14, 60);
-                    await Task.Delay(paceMs).ConfigureAwait(false);
+                    offset += Math.Max(0, currentRead);
+                    sentAnyChunk = true;
+                    _transferFlowController.OnChunkSent(effectiveTransferId, offset);
+
+                    long nowTick = Environment.TickCount64;
+                    if (isLast || nowTick - lastUiReportTick >= 80)
+                    {
+                        lastUiReportTick = nowTick;
+                        onProgress?.Invoke(offset, effectiveTotalSize);
+                    }
+
+                    if (isLast)
+                    {
+                        finishedCleanly = true;
+                        break;
+                    }
+
+                    int paceMs = _transferFlowController.ComputeNextChunkDelayMs(usedFileChannel, sendMs);
+                    if (paceMs > 0)
+                        await Task.Delay(paceMs, ct).ConfigureAwait(false);
+
+                    currentRead = await pendingReadTask!.ConfigureAwait(false);
+                    pendingReadTask = null;
+                    (currentBuf, nextBuf) = (nextBuf, currentBuf);
                 }
             }
+            finally
+            {
+                if (pendingReadTask is not null)
+                {
+                    try { await pendingReadTask.ConfigureAwait(false); } catch { }
+                }
+                ArrayPool<byte>.Shared.Return(currentBuf);
+                ArrayPool<byte>.Shared.Return(nextBuf);
+            }
 
-            return offset >= totalSize
-                ? (true, null)
-                : (false, "Transferência interrompida antes da conclusão.");
+            if (!finishedCleanly && (ct.IsCancellationRequested || IsTransferCancelled(effectiveTransferId)))
+            {
+                notifiedCancel = true;
+                SendTransferCancelToHost(effectiveTransferId, targetRemotePath);
+                return (false, "Transferência cancelada.");
+            }
+
+            if (!finishedCleanly && offset < totalSize)
+            {
+                if (sentAnyChunk && !notifiedCancel)
+                {
+                    notifiedCancel = true;
+                    SendTransferCancelToHost(effectiveTransferId, targetRemotePath);
+                }
+                return (false, "Transferência interrompida antes da conclusão.");
+            }
+
+            return (true, null);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!notifiedCancel)
+            {
+                SendTransferCancelToHost(effectiveTransferId, targetRemotePath);
+            }
+            return (false, "Transferência cancelada.");
         }
         catch (Exception ex)
         {
+            if (sentAnyChunk && !notifiedCancel)
+            {
+                notifiedCancel = true;
+                SendTransferCancelToHost(effectiveTransferId, targetRemotePath);
+            }
             AppDebugLog.Debug("AcessoRemoto", $"Falha no upload de {localFilePath}: {ex.Message}");
             return (false, ex.Message);
+        }
+        finally
+        {
+            _activeOutgoingTransferCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(effectiveTransferId, transferCts));
+            if (string.Equals(Volatile.Read(ref _activeUploadTransferId), effectiveTransferId, StringComparison.Ordinal))
+            {
+                Volatile.Write(ref _activeUploadTransferId, null);
+                Volatile.Write(ref _activeUploadRemotePath, null);
+            }
         }
     }
 
@@ -3430,6 +6073,8 @@ public partial class AcessoRemotoViewerWindow : Window
     {
         var ws = _ws;
         if (!_isConnected || ws == null || ws.State != WebSocketState.Open) return;
+
+        _transferFlowController.NotifyUserInputActivity();
 
         // Coalescência de movimentos de mouse: se o socket estiver ocupado enviando outro pacote,
         // substitui a coordenada pendente pela mais recente em vez de empilhar dezenas de movimentos antigos.
@@ -3490,6 +6135,234 @@ public partial class AcessoRemotoViewerWindow : Window
         }
     }
 
+    private void StartLatencyMonitorLoop(ClientWebSocket ws, CancellationToken ct)
+    {
+        if (Interlocked.CompareExchange(ref _latencyLoopStarted, 1, 0) != 0)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            int probesWithoutPong = 0;
+            bool unsupportedTooltipShown = false;
+            long lastObservedPongSeq = Interlocked.Read(ref _pongSequence);
+            long loopStartedTickMs = Environment.TickCount64;
+            long lastPongTickMs = loopStartedTickMs;
+
+            try
+            {
+                while (!ct.IsCancellationRequested && _isConnected && _isSessionAccepted && ws.State == WebSocketState.Open && ReferenceEquals(_ws, ws))
+                {
+                    long pongSeqBeforeSend = Interlocked.Read(ref _pongSequence);
+                    try
+                    {
+                        bool sendJson = _useJsonLatencyFallback || (!_hasReceivedBinaryPong && probesWithoutPong >= 2);
+                        bool sendBinary = !_useJsonLatencyFallback;
+                        await SendLatencyPingAsync(ws, sendBinary, sendJson, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch
+                    {
+                    }
+
+                    int delayMs = _transferFlowController.HasActiveTransfer
+                        ? AcessoRemotoTransferFlowController.FastLatencyPollIntervalMs
+                        : (_hasReceivedLatencyPong || probesWithoutPong >= 5
+                            ? AcessoRemotoTransferFlowController.IdleLatencyPollIntervalMs
+                            : 350);
+                    bool wokeEarly = await _latencyLoopWakeSignal.WaitAsync(delayMs, ct).ConfigureAwait(false);
+
+                    long nowTick = Environment.TickCount64;
+                    long currentPongSeq = Interlocked.Read(ref _pongSequence);
+                    if (currentPongSeq > lastObservedPongSeq || currentPongSeq > pongSeqBeforeSend)
+                    {
+                        lastObservedPongSeq = currentPongSeq;
+                        lastPongTickMs = nowTick;
+                        probesWithoutPong = 0;
+                        unsupportedTooltipShown = false;
+                    }
+                    else if (!wokeEarly)
+                    {
+                        probesWithoutPong++;
+                        if (_hasReceivedLatencyPong && probesWithoutPong >= 5 && (nowTick - lastPongTickMs) >= 10_000)
+                        {
+                            _hasReceivedLatencyPong = false;
+                            _hasReceivedBinaryPong = false;
+                            _ = Dispatcher.InvokeAsync(() =>
+                            {
+                                if (LatencyBadge != null && !_hasReceivedLatencyPong)
+                                {
+                                    UpdateLatencyUi(null);
+                                }
+                            });
+                        }
+
+                        if (!unsupportedTooltipShown && !_hasReceivedLatencyPong && probesWithoutPong >= 8 && (nowTick - loopStartedTickMs) >= 16_000)
+                        {
+                            unsupportedTooltipShown = true;
+                            _ = Dispatcher.InvokeAsync(() =>
+                            {
+                                if (LatencyBadge != null && !_hasReceivedLatencyPong)
+                                {
+                                    LatencyBadge.ToolTip = "Sem resposta de latência do host remoto (verifique se o serviço do host está atualizado).";
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+            finally
+            {
+                if (ReferenceEquals(_ws, ws))
+                {
+                    Interlocked.Exchange(ref _latencyLoopStarted, 0);
+                }
+            }
+        }, ct);
+    }
+
+    private void RecordLatencyPong(long sentTimestamp, bool fromBinary)
+    {
+        if (sentTimestamp <= 0)
+            return;
+
+        double elapsedMs = Stopwatch.GetElapsedTime(sentTimestamp).TotalMilliseconds;
+        if (elapsedMs < 0 || elapsedMs > 60_000)
+            return;
+
+        if (fromBinary)
+        {
+            _hasReceivedBinaryPong = true;
+            _useJsonLatencyFallback = false;
+        }
+        else if (!_hasReceivedBinaryPong)
+        {
+            _useJsonLatencyFallback = true;
+        }
+
+        _hasReceivedLatencyPong = true;
+        Interlocked.Increment(ref _pongSequence);
+        int rttMs = Math.Max(1, (int)Math.Round(elapsedMs));
+        _transferFlowController.RecordRttSample(rttMs);
+        _ = Dispatcher.InvokeAsync(() => UpdateLatencyUi(rttMs));
+    }
+
+    private async Task SendLatencyPingAsync(ClientWebSocket ws, bool sendBinary, bool sendJson, CancellationToken ct)
+    {
+        if (!_isConnected || !_isSessionAccepted || ws.State != WebSocketState.Open)
+            return;
+
+        long ts = Stopwatch.GetTimestamp();
+        byte[]? binaryPacket = null;
+        if (sendBinary)
+        {
+            binaryPacket = new byte[9];
+            binaryPacket[0] = AcessoRemotoProtocol.OpPing;
+            BinaryPrimitives.WriteInt64BigEndian(binaryPacket.AsSpan(1, 8), ts);
+        }
+
+        byte[]? jsonBytes = null;
+        if (sendJson)
+        {
+            jsonBytes = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                type = AcessoRemotoProtocol.TypeLatencyPing,
+                ts,
+            });
+        }
+
+        Interlocked.Increment(ref _pendingHighPriorityControlWrites);
+        try
+        {
+            await _wsSendLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await FlushPendingMouseMoveUnderLockAsync(ws).ConfigureAwait(false);
+                if (_isConnected && ws.State == WebSocketState.Open && ReferenceEquals(_ws, ws))
+                {
+                    _transferFlowController.RecordPingSent();
+                    if (binaryPacket != null)
+                    {
+                        await ws.SendAsync(new ArraySegment<byte>(binaryPacket), WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
+                    }
+                    if (jsonBytes != null)
+                    {
+                        await ws.SendAsync(new ArraySegment<byte>(jsonBytes), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                    }
+                }
+                await FlushPendingMouseMoveUnderLockAsync(ws).ConfigureAwait(false);
+            }
+            finally
+            {
+                _wsSendLock.Release();
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingHighPriorityControlWrites);
+        }
+    }
+
+    private void UpdateLatencyUi(int? rttMs)
+    {
+        if (LatencyBadge == null || LblLatencyText == null || LatBar1 == null || LatBar2 == null || LatBar3 == null || LatBar4 == null)
+            return;
+
+        if (!rttMs.HasValue)
+        {
+            LatBar1.Fill = LatencyBarIdleBrush;
+            LatBar2.Fill = LatencyBarIdleBrush;
+            LatBar3.Fill = LatencyBarIdleBrush;
+            LatBar4.Fill = LatencyBarIdleBrush;
+            LblLatencyText.Text = "-- ms";
+            LblLatencyText.Foreground = LatencyTextMutedBrush;
+            LatencyBadge.ToolTip = "Medindo latência até o host remoto...";
+            return;
+        }
+
+        int ms = rttMs.Value;
+        int activeBars;
+        SolidColorBrush activeBrush;
+        string qualityLabel;
+
+        if (ms <= 60)
+        {
+            activeBars = 4;
+            activeBrush = LatencyExcellentBrush;
+            qualityLabel = "Excelente";
+        }
+        else if (ms <= 120)
+        {
+            activeBars = 3;
+            activeBrush = LatencyGoodBrush;
+            qualityLabel = "Boa";
+        }
+        else if (ms <= 220)
+        {
+            activeBars = 2;
+            activeBrush = LatencyModerateBrush;
+            qualityLabel = "Moderada";
+        }
+        else
+        {
+            activeBars = 1;
+            activeBrush = LatencyHighBrush;
+            qualityLabel = "Alta";
+        }
+
+        LatBar1.Fill = activeBars >= 1 ? activeBrush : LatencyBarInactiveBrush;
+        LatBar2.Fill = activeBars >= 2 ? activeBrush : LatencyBarInactiveBrush;
+        LatBar3.Fill = activeBars >= 3 ? activeBrush : LatencyBarInactiveBrush;
+        LatBar4.Fill = activeBars >= 4 ? activeBrush : LatencyBarInactiveBrush;
+        LblLatencyText.Text = $"{ms} ms";
+        LblLatencyText.Foreground = LatencyTextActiveBrush;
+        LatencyBadge.ToolTip = $"Latência até o host remoto: {ms} ms ({qualityLabel})";
+    }
+
     private void SendJson(object payload)
     {
         _ = SendJsonAsync(payload);
@@ -3525,9 +6398,9 @@ public partial class AcessoRemotoViewerWindow : Window
         _ = SendFileJsonAsync(payload);
     }
 
-    private async Task<bool> SendFileJsonAsync(object payload)
+    private async Task<bool> SendFileJsonAsync(object payload, CancellationToken ct = default)
     {
-        if (!_isConnected) return false;
+        if (!_isConnected || ct.IsCancellationRequested) return false;
 
         ClientWebSocket? wsFile = null;
         if (_isFileChannelReady)
@@ -3542,16 +6415,17 @@ public partial class AcessoRemotoViewerWindow : Window
             }
         }
 
+        ct.ThrowIfCancellationRequested();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
 
         if (_isFileChannelReady && wsFile is { State: WebSocketState.Open })
         {
             try
             {
-                await _wsFileSendLock.WaitAsync().ConfigureAwait(false);
+                await _wsFileSendLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (_isConnected && _isFileChannelReady && wsFile.State == WebSocketState.Open)
+                    if (!ct.IsCancellationRequested && _isConnected && _isFileChannelReady && wsFile.State == WebSocketState.Open)
                     {
                         await wsFile.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None).ConfigureAwait(false);
                         return true;
@@ -3561,6 +6435,10 @@ public partial class AcessoRemotoViewerWindow : Window
                 {
                     _wsFileSendLock.Release();
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch
             {
@@ -3574,17 +6452,17 @@ public partial class AcessoRemotoViewerWindow : Window
         try
         {
             int yieldWait = 0;
-            while (Volatile.Read(ref _pendingInputPackets) > 0 && _isConnected && yieldWait < 10)
+            while ((Volatile.Read(ref _pendingInputPackets) > 0 || Volatile.Read(ref _pendingHighPriorityControlWrites) > 0) && _isConnected && yieldWait < 15)
             {
-                await Task.Delay(4).ConfigureAwait(false);
+                await Task.Delay(4, ct).ConfigureAwait(false);
                 yieldWait++;
             }
 
-            await _wsSendLock.WaitAsync().ConfigureAwait(false);
+            await _wsSendLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 await FlushPendingMouseMoveUnderLockAsync(ws).ConfigureAwait(false);
-                if (_isConnected && ws.State == WebSocketState.Open)
+                if (!ct.IsCancellationRequested && _isConnected && ws.State == WebSocketState.Open)
                 {
                     await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None).ConfigureAwait(false);
                 }
@@ -3594,6 +6472,92 @@ public partial class AcessoRemotoViewerWindow : Window
             {
                 _wsSendLock.Release();
             }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch { }
+
+        return false;
+    }
+
+    private async Task<bool> SendFileBinaryAsync(ReadOnlyMemory<byte> packet, CancellationToken ct = default)
+    {
+        if (!_isConnected || ct.IsCancellationRequested) return false;
+
+        ClientWebSocket? wsFile = null;
+        if (_isFileChannelReady)
+        {
+            wsFile = _wsFile;
+        }
+        else if (_isSessionAccepted)
+        {
+            if (await EnsureFileChannelConnectedAsync().ConfigureAwait(false))
+            {
+                wsFile = _wsFile;
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+
+        if (_isFileChannelReady && wsFile is { State: WebSocketState.Open })
+        {
+            try
+            {
+                await _wsFileSendLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (!ct.IsCancellationRequested && _isConnected && _isFileChannelReady && wsFile.State == WebSocketState.Open)
+                    {
+                        await wsFile.SendAsync(packet, WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
+                        return true;
+                    }
+                }
+                finally
+                {
+                    _wsFileSendLock.Release();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                _isFileChannelReady = false;
+            }
+        }
+
+        var ws = _ws;
+        if (!_isConnected || ws == null || ws.State != WebSocketState.Open) return false;
+        try
+        {
+            int yieldWait = 0;
+            while ((Volatile.Read(ref _pendingInputPackets) > 0 || Volatile.Read(ref _pendingHighPriorityControlWrites) > 0) && _isConnected && yieldWait < 15)
+            {
+                await Task.Delay(4, ct).ConfigureAwait(false);
+                yieldWait++;
+            }
+
+            await _wsSendLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await FlushPendingMouseMoveUnderLockAsync(ws).ConfigureAwait(false);
+                if (!ct.IsCancellationRequested && _isConnected && ws.State == WebSocketState.Open)
+                {
+                    await ws.SendAsync(packet, WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
+                }
+                await FlushPendingMouseMoveUnderLockAsync(ws).ConfigureAwait(false);
+            }
+            finally
+            {
+                _wsSendLock.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch { }
 
@@ -3862,7 +6826,7 @@ public partial class AcessoRemotoViewerWindow : Window
         }
     }
 
-    private void BtnDownloadFile_Click(object sender, RoutedEventArgs e)
+    private async void BtnDownloadFile_Click(object sender, RoutedEventArgs e)
     {
         if (LvFiles.SelectedItem is not RemoteViewerFileItem item)
         {
@@ -3884,16 +6848,57 @@ public partial class AcessoRemotoViewerWindow : Window
         if (sfd.ShowDialog() == true)
         {
             string transferId = Guid.NewGuid().ToString("N");
+            TryCancelActiveDownloadSession(expectedTransferId: null, deletePartialFile: true, notifyRemoteCancel: true, cancelledByUser: false, out var prevWriterTask);
+            if (prevWriterTask is not null)
+            {
+                try
+                {
+                    await Task.WhenAny(prevWriterTask, Task.Delay(1500));
+                }
+                catch
+                {
+                }
+            }
+
+            if (_isClosingSession || !_isConnected)
+                return;
+
+            string finalPath = sfd.FileName;
+            string partPath = AcessoRemotoFileSystem.GetPartialFilePath(finalPath);
+            System.IO.FileStream downloadStream;
+            try
+            {
+                downloadStream = new System.IO.FileStream(
+                    partPath,
+                    System.IO.FileMode.Create,
+                    System.IO.FileAccess.Write,
+                    System.IO.FileShare.Read,
+                    bufferSize: AcessoRemotoProtocol.DedicatedFileChunkSize,
+                    System.IO.FileOptions.Asynchronous | System.IO.FileOptions.SequentialScan);
+            }
+            catch (Exception ex)
+            {
+                LblTransferStatus.Text = $"Falha ao criar arquivo: {ex.Message}";
+                MessageBox.Show($"Não foi possível criar o arquivo de destino:\n{ex.Message}", "Erro de Transferência", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            var downloadSession = new DownloadWriteSession(
+                transferId,
+                finalPath,
+                partPath,
+                downloadStream,
+                _transferFlowController.BeginPassiveTransfer());
+
             lock (_downloadSync)
             {
-                try { _downloadStream?.Dispose(); } catch { }
-                _downloadDestPath = sfd.FileName;
-                _downloadStream = System.IO.File.Create(_downloadDestPath);
-                _activeDownloadTransferId = transferId;
+                _activeDownloadSession = downloadSession;
             }
+            downloadSession.WriterTask = Task.Run(() => RunDownloadWriterLoopAsync(downloadSession));
 
             TransferProgressBar.Value = 0;
             LblTransferStatus.Text = item.IsDir ? $"Compactando e baixando pasta '{item.Name}'..." : $"Iniciando download de {item.Name}...";
+            UpdateTransferCancelButtonsUi();
 
             string remoteFilePath = Path.Combine(_currentRemotePath, item.Name);
             SendFileJson(new

@@ -262,7 +262,9 @@ internal sealed class MainForm : Form
 
     void OnMainFormLoad(object? sender, EventArgs e)
     {
-        ShowPage("home");
+        if (_contentHost.Controls.Count == 0)
+            ShowPage(_activePageId);
+
         EnsureBackgroundServicesStarted();
 
         if (_startMinimized)
@@ -354,6 +356,26 @@ internal sealed class MainForm : Form
             {
                 RegisterHotKey(Handle, HOTKEY_ID_ACESSO_REMOTO, MOD_CONTROL | MOD_ALT, VK_SPACE);
             }
+
+            // Quando iniciado minimizado na bandeja (SetVisibleCore(false)), o WinForms não dispara Load/Shown
+            // até que a janela se torne visível. Garantimos o início imediato dos serviços em segundo plano
+            // (Acesso Remoto, Monitoramento de Atualizações e Inventário) assim que o handle é criado.
+            BeginInvoke(() =>
+            {
+                if (IsDisposed)
+                    return;
+
+                EnsureBackgroundServicesStarted();
+
+                if (_startMinimized && !_allowShow)
+                {
+                    _ = Task.Delay(2000).ContinueWith(_ =>
+                    {
+                        if (!IsDisposed)
+                            MemoryOptimizer.TrimWorkingSet();
+                    });
+                }
+            });
         }
     }
 

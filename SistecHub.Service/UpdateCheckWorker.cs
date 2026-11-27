@@ -29,7 +29,7 @@ public sealed class UpdateCheckWorker
 
         await DelayUntilWorkDueAsync(StartupDelay, stoppingToken).ConfigureAwait(false);
 
-        var lastAutomaticCheck = DateTime.UtcNow;
+        var lastAutomaticCheck = DateTime.MinValue;
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -77,12 +77,7 @@ public sealed class UpdateCheckWorker
                     WriteStatus(UpdateServicePhase.Error, ex.Message);
                 }
 
-                if (automaticDue
-                    && !installRequested
-                    && !checkRequested
-                    && !betaCheckRequested
-                    && !shouldApplyPending)
-                    lastAutomaticCheck = DateTime.UtcNow;
+                lastAutomaticCheck = DateTime.UtcNow;
 
                 MemoryOptimizer.TrimWorkingSet();
             }
@@ -98,7 +93,8 @@ public sealed class UpdateCheckWorker
     static bool ShouldApplyPendingNow() =>
         VelopackUpdateEngine.PendingRestart is { } pending
         && !string.Equals(VelopackUpdateEngine.DisplayVersion, pending.Version.ToString(), StringComparison.OrdinalIgnoreCase)
-        && !SistecHubAppProcess.IsRunning();
+        && !SistecHubAppProcess.IsRunning()
+        && !RemotoSasCoordinator.IsRemoteSessionActiveOnMachine();
 
     async Task DelayUntilWorkDueAsync(TimeSpan maxWait, CancellationToken stoppingToken)
     {
@@ -293,6 +289,18 @@ public sealed class UpdateCheckWorker
             WriteStatus(
                 UpdateServicePhase.PendingAppClose,
                 $"Versão {version} pronta. Feche o SistecHub para instalar.",
+                VelopackUpdateEngine.DisplayVersion,
+                version,
+                100);
+            return;
+        }
+
+        if (RemotoSasCoordinator.IsRemoteSessionActiveOnMachine())
+        {
+            UpdateActivityLog.Info("Update", $"Versão {version} pronta, mas há uma sessão de suporte remoto ativa. A aguardar término do atendimento.");
+            WriteStatus(
+                UpdateServicePhase.PendingAppClose,
+                $"Versão {version} pronta. Aguardando término da sessão de suporte remoto para instalar.",
                 VelopackUpdateEngine.DisplayVersion,
                 version,
                 100);

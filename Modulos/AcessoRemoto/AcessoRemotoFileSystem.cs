@@ -6,28 +6,87 @@ namespace SistecHub.Modulos.AcessoRemoto;
 
 internal static class AcessoRemotoFileSystem
 {
+    public const int FileStreamBufferSize = AcessoRemotoProtocol.DedicatedFileChunkSize; // 256 KB
+    public const string PartialFileExtension = ".sistecpart";
+    private const long MaxPreallocateBytes = 8L * 1024 * 1024 * 1024; // 8 GB teto de segurança para SetLength
+
+    public static string GetPartialFilePath(string finalPath)
+    {
+        if (string.IsNullOrWhiteSpace(finalPath))
+            return finalPath;
+        return finalPath.EndsWith(PartialFileExtension, StringComparison.OrdinalIgnoreCase)
+            ? finalPath
+            : finalPath + PartialFileExtension;
+    }
+
+    public static void TryDeleteFileQuietly(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch
+        {
+        }
+    }
+
     private sealed class ActiveUploadStream : IDisposable
     {
-        public readonly object SyncRoot = new();
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public readonly string FinalPath;
+        public readonly string PartPath;
         public FileStream? Stream;
+        private int _disposed;
 
-        public ActiveUploadStream(FileStream stream)
+        public ActiveUploadStream(string finalPath, string partPath, FileStream stream)
         {
+            FinalPath = finalPath;
+            PartPath = partPath;
             Stream = stream;
         }
 
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
         public void Dispose()
         {
-            lock (SyncRoot)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            Gate.Wait();
+            try
             {
                 try { Stream?.Dispose(); } catch { }
                 Stream = null;
+            }
+            finally
+            {
+                Gate.Release();
             }
         }
     }
 
     private static readonly ConcurrentDictionary<string, ActiveUploadStream> ActiveUploadStreams =
         new(StringComparer.OrdinalIgnoreCase);
+
+    private static void TryPreallocate(FileStream fs, long totalSize)
+    {
+        if (totalSize <= FileStreamBufferSize || totalSize > MaxPreallocateBytes)
+            return;
+
+        try
+        {
+            fs.SetLength(totalSize);
+            if (fs.Position != 0)
+                fs.Seek(0, SeekOrigin.Begin);
+        }
+        catch
+        {
+            // Se o sistema de arquivos não permitir pré-alocação, segue gravação incremental normal.
+        }
+    }
 
     public static List<string> GetDrives()
     {
@@ -62,8 +121,11 @@ internal static class AcessoRemotoFileSystem
             string.Equals(trimmed, "DESKTOP", StringComparison.OrdinalIgnoreCase))
         {
             var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            if (string.IsNullOrWhiteSpace(desktop))
+            if (string.IsNullOrWhiteSpace(desktop)
+                || desktop.Contains("systemprofile", StringComparison.OrdinalIgnoreCase))
+            {
                 desktop = @"C:\Users\Public\Desktop";
+            }
 
             var desktopRoot = Path.GetFullPath(desktop);
             if (trimmed.Length <= 7)
@@ -174,7 +236,7 @@ internal static class AcessoRemotoFileSystem
     public static (byte[] Chunk, long TotalSize, bool IsLast) ReadFileChunk(string filePath, long offset, int chunkSize)
     {
         filePath = ResolvePath(filePath);
-        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 64 * 1024, FileOptions.SequentialScan);
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: FileStreamBufferSize, FileOptions.SequentialScan);
         long totalSize = fs.Length;
 
         if (offset >= totalSize)
@@ -190,82 +252,319 @@ internal static class AcessoRemotoFileSystem
         return (buf, totalSize, isLast);
     }
 
-    public static void WriteFileChunk(string filePath, long offset, byte[] chunk, bool isLast = false)
+    public static void WriteFileChunk(string filePath, long offset, byte[] chunk, bool isLast = false, long totalSize = -1)
     {
         var resolvedPath = Path.GetFullPath(ResolvePath(filePath));
+        var partPath = GetPartialFilePath(resolvedPath);
         var parentDir = Path.GetDirectoryName(resolvedPath);
         if (!string.IsNullOrWhiteSpace(parentDir))
             Directory.CreateDirectory(parentDir);
 
-        // Caminho rápido para arquivos enviados em chunk único (<= 256 KB)
+        // Caminho rápido para arquivos enviados em chunk único (grava em .sistecpart e renomeia ao final)
         if (offset == 0 && isLast)
         {
-            CloseActiveUpload(resolvedPath);
-            using var singleFs = new FileStream(resolvedPath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: 64 * 1024);
-            if (chunk.Length > 0)
-                singleFs.Write(chunk, 0, chunk.Length);
-            return;
-        }
-
-        if (offset == 0)
-        {
-            CloseActiveUpload(resolvedPath);
-            var fs = new FileStream(resolvedPath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: 64 * 1024);
-            var active = new ActiveUploadStream(fs);
+            CloseActiveUpload(resolvedPath, deletePartialFile: true);
             try
             {
-                if (chunk.Length > 0)
-                    fs.Write(chunk, 0, chunk.Length);
-                ActiveUploadStreams[resolvedPath] = active;
+                using (var singleFs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: FileStreamBufferSize, FileOptions.SequentialScan))
+                {
+                    if (chunk.Length > 0)
+                        singleFs.Write(chunk, 0, chunk.Length);
+                    singleFs.Flush();
+                }
+
+                if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                    File.Move(partPath, resolvedPath, overwrite: true);
             }
             catch
             {
-                active.Dispose();
+                if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                    TryDeleteFileQuietly(partPath);
                 throw;
             }
             return;
         }
 
-        if (!ActiveUploadStreams.TryGetValue(resolvedPath, out var existingEntry))
+        if (offset == 0)
         {
-            var fs = new FileStream(resolvedPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: 64 * 1024);
-            var newEntry = new ActiveUploadStream(fs);
-            existingEntry = ActiveUploadStreams.GetOrAdd(resolvedPath, newEntry);
-            if (!ReferenceEquals(existingEntry, newEntry))
-                newEntry.Dispose();
+            CloseActiveUpload(resolvedPath, deletePartialFile: true);
+            var fs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: FileStreamBufferSize, FileOptions.SequentialScan);
+            var active = new ActiveUploadStream(resolvedPath, partPath, fs);
+            bool failed = true;
+            active.Gate.Wait();
+            try
+            {
+                ActiveUploadStreams[resolvedPath] = active;
+                TryPreallocate(fs, totalSize);
+                if (chunk.Length > 0)
+                    fs.Write(chunk, 0, chunk.Length);
+                failed = false;
+            }
+            finally
+            {
+                active.Gate.Release();
+                if (failed)
+                {
+                    ActiveUploadStreams.TryRemove(new KeyValuePair<string, ActiveUploadStream>(resolvedPath, active));
+                    active.Dispose();
+                    if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                        TryDeleteFileQuietly(partPath);
+                }
+            }
+            return;
         }
 
-        try
+        while (true)
         {
-            lock (existingEntry.SyncRoot)
+            if (!ActiveUploadStreams.TryGetValue(resolvedPath, out var existingEntry) || existingEntry.IsDisposed)
+            {
+                var fs = new FileStream(partPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: FileStreamBufferSize, FileOptions.SequentialScan);
+                var newEntry = new ActiveUploadStream(resolvedPath, partPath, fs);
+                existingEntry = ActiveUploadStreams.AddOrUpdate(resolvedPath, newEntry, (_, old) => old.IsDisposed ? newEntry : old);
+                if (!ReferenceEquals(existingEntry, newEntry))
+                    newEntry.Dispose();
+            }
+
+            bool retry = false;
+            bool failed = false;
+            existingEntry.Gate.Wait();
+            try
             {
                 var s = existingEntry.Stream;
-                if (s == null)
+                if (existingEntry.IsDisposed || s is null)
                 {
-                    s = new FileStream(resolvedPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: 64 * 1024);
-                    existingEntry.Stream = s;
+                    retry = true;
                 }
+                else
+                {
+                    if (s.Position != offset)
+                        s.Seek(offset, SeekOrigin.Begin);
 
-                if (s.Position != offset)
-                    s.Seek(offset, SeekOrigin.Begin);
+                    if (chunk.Length > 0)
+                        s.Write(chunk, 0, chunk.Length);
 
-                if (chunk.Length > 0)
-                    s.Write(chunk, 0, chunk.Length);
+                    if (isLast)
+                    {
+                        long finalEnd = offset + chunk.Length;
+                        if (s.Length != finalEnd)
+                            s.SetLength(finalEnd);
+                        s.Flush();
+                    }
+                }
             }
-        }
-        catch
-        {
-            CloseActiveUpload(resolvedPath);
-            throw;
-        }
+            catch
+            {
+                failed = true;
+                throw;
+            }
+            finally
+            {
+                existingEntry.Gate.Release();
+                if (failed)
+                {
+                    ActiveUploadStreams.TryRemove(new KeyValuePair<string, ActiveUploadStream>(resolvedPath, existingEntry));
+                    existingEntry.Dispose();
+                    if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                        TryDeleteFileQuietly(partPath);
+                }
+            }
 
-        if (isLast)
-        {
-            CloseActiveUpload(resolvedPath);
+            if (retry)
+                continue;
+
+            if (isLast)
+            {
+                ActiveUploadStreams.TryRemove(new KeyValuePair<string, ActiveUploadStream>(resolvedPath, existingEntry));
+                existingEntry.Dispose();
+                if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        File.Move(partPath, resolvedPath, overwrite: true);
+                    }
+                    catch
+                    {
+                        TryDeleteFileQuietly(partPath);
+                        throw;
+                    }
+                }
+            }
+            return;
         }
     }
 
-    public static void CloseActiveUpload(string? filePath)
+    public static async Task WriteFileChunkAsync(
+        string filePath,
+        long offset,
+        ReadOnlyMemory<byte> chunk,
+        bool isLast = false,
+        long totalSize = -1,
+        CancellationToken ct = default)
+    {
+        var resolvedPath = Path.GetFullPath(ResolvePath(filePath));
+        var partPath = GetPartialFilePath(resolvedPath);
+        var parentDir = Path.GetDirectoryName(resolvedPath);
+        if (!string.IsNullOrWhiteSpace(parentDir))
+            Directory.CreateDirectory(parentDir);
+
+        // Caminho rápido para arquivos enviados em chunk único (grava em .sistecpart e renomeia ao final)
+        if (offset == 0 && isLast)
+        {
+            ct.ThrowIfCancellationRequested();
+            CloseActiveUpload(resolvedPath, deletePartialFile: true);
+            try
+            {
+                await using (var singleFs = new FileStream(
+                    partPath,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.Read,
+                    bufferSize: FileStreamBufferSize,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan))
+                {
+                    if (!chunk.IsEmpty)
+                        await singleFs.WriteAsync(chunk, ct).ConfigureAwait(false);
+                    await singleFs.FlushAsync(ct).ConfigureAwait(false);
+                }
+
+                ct.ThrowIfCancellationRequested();
+                if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                    File.Move(partPath, resolvedPath, overwrite: true);
+            }
+            catch
+            {
+                if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                    TryDeleteFileQuietly(partPath);
+                throw;
+            }
+            return;
+        }
+
+        if (offset == 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            CloseActiveUpload(resolvedPath, deletePartialFile: true);
+            var fs = new FileStream(
+                partPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.Read,
+                bufferSize: FileStreamBufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var active = new ActiveUploadStream(resolvedPath, partPath, fs);
+            bool failed = true;
+            active.Gate.Wait();
+            try
+            {
+                ActiveUploadStreams[resolvedPath] = active;
+                TryPreallocate(fs, totalSize);
+                if (!chunk.IsEmpty)
+                    await fs.WriteAsync(chunk, ct).ConfigureAwait(false);
+                failed = false;
+            }
+            finally
+            {
+                active.Gate.Release();
+                if (failed)
+                {
+                    ActiveUploadStreams.TryRemove(new KeyValuePair<string, ActiveUploadStream>(resolvedPath, active));
+                    active.Dispose();
+                    if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                        TryDeleteFileQuietly(partPath);
+                }
+            }
+            return;
+        }
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (!ActiveUploadStreams.TryGetValue(resolvedPath, out var existingEntry) || existingEntry.IsDisposed)
+            {
+                var fs = new FileStream(
+                    partPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.Write,
+                    FileShare.Read,
+                    bufferSize: FileStreamBufferSize,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                var newEntry = new ActiveUploadStream(resolvedPath, partPath, fs);
+                existingEntry = ActiveUploadStreams.AddOrUpdate(resolvedPath, newEntry, (_, old) => old.IsDisposed ? newEntry : old);
+                if (!ReferenceEquals(existingEntry, newEntry))
+                    newEntry.Dispose();
+            }
+
+            bool retry = false;
+            bool failed = false;
+            await existingEntry.Gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var s = existingEntry.Stream;
+                if (existingEntry.IsDisposed || s is null)
+                {
+                    retry = true;
+                }
+                else
+                {
+                    if (s.Position != offset)
+                        s.Seek(offset, SeekOrigin.Begin);
+
+                    if (!chunk.IsEmpty)
+                        await s.WriteAsync(chunk, ct).ConfigureAwait(false);
+
+                    if (isLast)
+                    {
+                        long finalEnd = offset + chunk.Length;
+                        if (s.Length != finalEnd)
+                            s.SetLength(finalEnd);
+                        await s.FlushAsync(ct).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch
+            {
+                failed = true;
+                throw;
+            }
+            finally
+            {
+                existingEntry.Gate.Release();
+                if (failed)
+                {
+                    ActiveUploadStreams.TryRemove(new KeyValuePair<string, ActiveUploadStream>(resolvedPath, existingEntry));
+                    existingEntry.Dispose();
+                    if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                        TryDeleteFileQuietly(partPath);
+                }
+            }
+
+            if (retry)
+                continue;
+
+            if (isLast)
+            {
+                ActiveUploadStreams.TryRemove(new KeyValuePair<string, ActiveUploadStream>(resolvedPath, existingEntry));
+                existingEntry.Dispose();
+                if (!string.Equals(partPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        File.Move(partPath, resolvedPath, overwrite: true);
+                    }
+                    catch
+                    {
+                        TryDeleteFileQuietly(partPath);
+                        throw;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    public static void CloseActiveUpload(string? filePath, bool deletePartialFile = false)
     {
         if (string.IsNullOrWhiteSpace(filePath))
             return;
@@ -280,27 +579,51 @@ internal static class AcessoRemotoFileSystem
             resolvedPath = ResolvePath(filePath);
         }
 
+        string? partPath = null;
         if (ActiveUploadStreams.TryRemove(resolvedPath, out var active))
         {
+            partPath = active.PartPath;
             active.Dispose();
+        }
+
+        if (deletePartialFile)
+        {
+            string effectivePartPath = partPath ?? GetPartialFilePath(resolvedPath);
+            if (!string.Equals(effectivePartPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteFileQuietly(effectivePartPath);
+            }
         }
     }
 
-    public static void CloseAllActiveUploads()
+    public static void AbortActiveUpload(string? filePath)
+    {
+        CloseActiveUpload(filePath, deletePartialFile: true);
+    }
+
+    public static void CloseAllActiveUploads(bool deletePartialFiles = true)
     {
         foreach (var key in ActiveUploadStreams.Keys)
         {
             if (ActiveUploadStreams.TryRemove(key, out var active))
             {
                 active.Dispose();
+                if (deletePartialFiles)
+                {
+                    if (!string.Equals(active.PartPath, active.FinalPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryDeleteFileQuietly(active.PartPath);
+                    }
+                }
+
                 try
                 {
                     var fileName = Path.GetFileName(key);
                     if (fileName.StartsWith("sistec_extract_", StringComparison.OrdinalIgnoreCase) &&
-                        fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
-                        File.Exists(key))
+                        fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                     {
-                        File.Delete(key);
+                        TryDeleteFileQuietly(GetPartialFilePath(key));
+                        TryDeleteFileQuietly(key);
                     }
                 }
                 catch
@@ -365,11 +688,24 @@ internal static class AcessoRemotoFileSystem
             if (!string.IsNullOrWhiteSpace(parentDir))
                 Directory.CreateDirectory(parentDir);
 
-            CloseActiveUpload(targetPath);
-            using (var entryStream = entry.Open())
-            using (var outStream = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: 64 * 1024))
+            CloseActiveUpload(targetPath, deletePartialFile: true);
+            var partTarget = GetPartialFilePath(targetPath);
+            try
             {
-                entryStream.CopyTo(outStream);
+                using (var entryStream = entry.Open())
+                using (var outStream = new FileStream(partTarget, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: FileStreamBufferSize, FileOptions.SequentialScan))
+                {
+                    entryStream.CopyTo(outStream, FileStreamBufferSize);
+                }
+
+                if (!string.Equals(partTarget, targetPath, StringComparison.OrdinalIgnoreCase))
+                    File.Move(partTarget, targetPath, overwrite: true);
+            }
+            catch
+            {
+                if (!string.Equals(partTarget, targetPath, StringComparison.OrdinalIgnoreCase))
+                    TryDeleteFileQuietly(partTarget);
+                throw;
             }
 
             try
@@ -389,7 +725,7 @@ internal static class AcessoRemotoFileSystem
             return;
 
         path = ResolvePath(path);
-        CloseActiveUpload(path);
+        CloseActiveUpload(path, deletePartialFile: true);
         if (Directory.Exists(path))
             Directory.Delete(path, recursive: true);
         else if (File.Exists(path))

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
@@ -322,7 +323,7 @@ internal static class AcessoRemotoClipboard
 
     public static void ApplyRemoteTextToLocalClipboard(string text)
     {
-        if (string.IsNullOrEmpty(text))
+        if (string.IsNullOrEmpty(text) || AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
             return;
 
         _lastAppliedText = text;
@@ -389,7 +390,7 @@ internal static class AcessoRemotoClipboard
         IReadOnlyList<AcessoRemotoClipboardFileItem> items,
         Func<int, Stream?> streamFactory)
     {
-        if (items == null || items.Count == 0)
+        if (items == null || items.Count == 0 || AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
             return;
 
         SuppressClipboardNotifications(1200);
@@ -574,17 +575,7 @@ internal sealed class VirtualFileDataObject : ComIDataObject
                 return;
             }
 
-            if ((format.tymed & TYMED.TYMED_HGLOBAL) != 0)
-            {
-                using var stream = _streamFactory(index);
-                using var ms = new MemoryStream();
-                stream?.CopyTo(ms);
-                medium.tymed = TYMED.TYMED_HGLOBAL;
-                medium.unionmember = AllocHGlobalFromBytes(ms.ToArray());
-                medium.pUnkForRelease = null;
-                return;
-            }
-
+            // Nunca serve TYMED_HGLOBAL para FileContents: evitaria carregar arquivos multi-GB (.iso) inteiros em RAM.
             Marshal.ThrowExceptionForHR(DV_E_TYMED);
         }
 
@@ -612,7 +603,7 @@ internal sealed class VirtualFileDataObject : ComIDataObject
         {
             if (format.lindex >= 0 && format.lindex < _items.Count && _items[format.lindex].IsDir)
                 return DV_E_FORMATETC;
-            return (format.tymed & (TYMED.TYMED_ISTREAM | TYMED.TYMED_HGLOBAL)) != 0 ? S_OK : DV_E_TYMED;
+            return (format.tymed & TYMED.TYMED_ISTREAM) != 0 ? S_OK : DV_E_TYMED;
         }
 
         return DV_E_FORMATETC;
@@ -662,7 +653,7 @@ internal sealed class VirtualFileDataObject : ComIDataObject
                 ptd = IntPtr.Zero,
                 dwAspect = DVASPECT.DVASPECT_CONTENT,
                 lindex = -1,
-                tymed = TYMED.TYMED_ISTREAM | TYMED.TYMED_HGLOBAL
+                tymed = TYMED.TYMED_ISTREAM
             },
             new FORMATETC
             {
@@ -836,10 +827,16 @@ internal sealed class ManagedEnumFormatEtc : IEnumFORMATETC
 internal sealed class ManagedComStream : IStream, IDisposable
 {
     private readonly Stream _inner;
+    private int _disposed;
 
     public ManagedComStream(Stream inner)
     {
         _inner = inner;
+    }
+
+    ~ManagedComStream()
+    {
+        Dispose();
     }
 
     public void Read(byte[] pv, int cb, IntPtr pcbRead)
@@ -892,20 +889,27 @@ internal sealed class ManagedComStream : IStream, IDisposable
 
     public void CopyTo(IStream pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten)
     {
-        byte[] buffer = new byte[AcessoRemotoProtocol.DefaultFileChunkSize];
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(AcessoRemotoProtocol.DefaultFileChunkSize);
         long totalRead = 0;
         long totalWritten = 0;
 
-        while (totalRead < cb)
+        try
         {
-            int toRead = (int)Math.Min(buffer.Length, cb - totalRead);
-            int read = _inner.Read(buffer, 0, toRead);
-            if (read <= 0)
-                break;
+            while (totalRead < cb)
+            {
+                int toRead = (int)Math.Min(buffer.Length, cb - totalRead);
+                int read = _inner.Read(buffer, 0, toRead);
+                if (read <= 0)
+                    break;
 
-            totalRead += read;
-            pstm.Write(buffer, read, IntPtr.Zero);
-            totalWritten += read;
+                totalRead += read;
+                pstm.Write(buffer, read, IntPtr.Zero);
+                totalWritten += read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
 
         if (pcbRead != IntPtr.Zero)
@@ -946,46 +950,471 @@ internal sealed class ManagedComStream : IStream, IDisposable
 
     public void Dispose()
     {
-        _inner.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            try { _inner.Dispose(); } catch { }
+        }
+        GC.SuppressFinalize(this);
     }
 }
 
 /// <summary>
 /// Stream sob demanda alimentado por chunks recebidos via WebSocket para que o Windows Explorer
 /// grave os bytes diretamente no destino do Ctrl+V à medida que chegam da rede.
+/// Utiliza fila limitada com ArrayPool (evita crescimento ilimitado de RAM / LOH), ACK orientado
+/// ao consumo real do Explorer e detecção de cancelamento quando o IStream COM é liberado.
 /// </summary>
 internal sealed class RemoteClipboardPullStream : Stream
 {
-    private readonly BlockingCollection<byte[]> _chunks = new();
+    public const int MaxBufferedChunks = 28; // 28 * 256 KB = 7 MB teto rígido por transferência (> janela de 24 chunks)
+    public const int DefaultIdleAutoCancelMs = 12_000;
+    private const int IdleCancelCheckIntervalMs = 1500;
+    private const int OverflowWaitTimeoutMs = 2000;
+
+    private readonly record struct PooledChunk(byte[] Buffer, int Length, long EndOffset);
+
+    private readonly object _sync = new();
+    private readonly object _ctsLock = new();
+    private readonly Queue<PooledChunk> _queue = new();
+    private readonly SemaphoreSlim _dataAvailable = new(0, 1);
+    private readonly SemaphoreSlim _spaceAvailable = new(MaxBufferedChunks, MaxBufferedChunks);
+    private readonly CancellationTokenSource _cancelCts = new();
+    private readonly CancellationToken _cancelToken;
     private readonly long _totalSize;
-    private byte[] _currentChunk = Array.Empty<byte>();
+    private readonly int _idleAutoCancelMs;
+    private readonly Action<long>? _onChunkConsumed;
+    private readonly Action? _onCancelled;
+
+    private byte[]? _currentChunkBuffer;
+    private int _currentChunkLength;
     private int _currentChunkOffset;
+    private long _currentChunkEndOffset;
     private long _position;
+    private long _lastPushedOffset;
+    private long _lastReadTickMs;
+    private long _lastGcNudgeTickMs;
+    private int _gcNudgeInFlight;
+    private int _watchdogStarted;
+    private int _cancelCallbackInvoked;
+    private int _disposed;
+    private bool _ctsDisposed;
+    private bool _completed;
+    private bool _completedNormally;
+    private bool _cancelled;
     private Exception? _error;
 
-    public RemoteClipboardPullStream(long totalSize)
+    public RemoteClipboardPullStream(
+        long totalSize,
+        Action<long>? onChunkConsumed = null,
+        Action? onCancelled = null,
+        int idleAutoCancelMs = DefaultIdleAutoCancelMs)
     {
         _totalSize = Math.Max(0, totalSize);
+        _idleAutoCancelMs = idleAutoCancelMs;
+        _onChunkConsumed = onChunkConsumed;
+        _onCancelled = onCancelled;
+        _cancelToken = _cancelCts.Token;
+        _lastReadTickMs = Environment.TickCount64;
+    }
+
+    public int BufferedChunkCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _queue.Count + (_currentChunkBuffer is not null ? 1 : 0);
+            }
+        }
+    }
+
+    public bool IsCancelled
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _cancelled;
+            }
+        }
+    }
+
+    public bool IsCompletedNormally
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _completedNormally;
+            }
+        }
     }
 
     public void PushChunk(byte[] data, bool isLast, string? errorMessage = null)
     {
+        long endOffset = Interlocked.Add(ref _lastPushedOffset, data?.Length ?? 0);
+        PushChunk(data is not null ? data.AsSpan() : ReadOnlySpan<byte>.Empty, endOffset, isLast, errorMessage);
+    }
+
+    public bool PushChunk(ReadOnlySpan<byte> data, long endOffset, bool isLast, string? errorMessage = null)
+    {
         if (!string.IsNullOrEmpty(errorMessage))
         {
-            _error = new IOException(errorMessage);
-            try { _chunks.CompleteAdding(); } catch { }
-            return;
+            FailWithError(errorMessage);
+            return false;
         }
+
+        if (IsStopped())
+            return false;
 
         if (data.Length > 0)
         {
-            try { _chunks.Add(data); } catch { }
+            if (!_spaceAvailable.Wait(0))
+            {
+                TryNudgeComStreamFinalization();
+                try
+                {
+                    if (!_spaceAvailable.Wait(OverflowWaitTimeoutMs, _cancelToken))
+                    {
+                        Cancel("Buffer de área de transferência cheio (transferência cancelada ou interrompida).", suppressCancelCallback: false);
+                        return false;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+            }
+
+            if (!EnqueuePooledChunk(data, endOffset, isLast))
+                return false;
+
+            EnsureWatchdogStarted();
+            return true;
         }
 
         if (isLast)
         {
-            try { _chunks.CompleteAdding(); } catch { }
+            MarkCompleted(endOffset);
         }
+        return true;
+    }
+
+    public async Task<bool> PushChunkAsync(
+        ReadOnlyMemory<byte> data,
+        long endOffset,
+        bool isLast,
+        CancellationToken ct = default)
+    {
+        if (IsStopped())
+            return false;
+
+        if (!data.IsEmpty)
+        {
+            if (!_spaceAvailable.Wait(0))
+            {
+                TryNudgeComStreamFinalization();
+                try
+                {
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancelToken);
+                    if (!await _spaceAvailable.WaitAsync(OverflowWaitTimeoutMs, linkedCts.Token).ConfigureAwait(false))
+                    {
+                        Cancel("Buffer de área de transferência cheio (transferência cancelada ou interrompida).", suppressCancelCallback: false);
+                        return false;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+            }
+
+            if (!EnqueuePooledChunk(data.Span, endOffset, isLast))
+                return false;
+
+            EnsureWatchdogStarted();
+            return true;
+        }
+
+        if (isLast)
+        {
+            MarkCompleted(endOffset);
+        }
+        return true;
+    }
+
+    private bool IsStopped()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return true;
+        lock (_sync)
+        {
+            return _cancelled || _completed;
+        }
+    }
+
+    private bool EnqueuePooledChunk(ReadOnlySpan<byte> data, long endOffset, bool isLast)
+    {
+        byte[]? rented = null;
+        bool enqueued = false;
+        try
+        {
+            rented = ArrayPool<byte>.Shared.Rent(data.Length);
+            data.CopyTo(rented);
+
+            lock (_sync)
+            {
+                if (_cancelled || _completed || Volatile.Read(ref _disposed) != 0)
+                    return false;
+
+                _queue.Enqueue(new PooledChunk(rented, data.Length, endOffset));
+                rented = null;
+                enqueued = true;
+                if (endOffset > _lastPushedOffset)
+                    _lastPushedOffset = endOffset;
+                if (isLast)
+                    _completed = true;
+            }
+
+            ReleaseDataSignal();
+            return true;
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+            if (!enqueued)
+                ReleaseSpaceSignal();
+        }
+    }
+
+    private void MarkCompleted(long endOffset)
+    {
+        bool shouldAckEmpty = false;
+        lock (_sync)
+        {
+            if (_cancelled || Volatile.Read(ref _disposed) != 0)
+                return;
+            if (endOffset > _lastPushedOffset)
+                _lastPushedOffset = endOffset;
+            if (!_completed)
+            {
+                _completed = true;
+                if ((_totalSize == 0 || _position >= _totalSize) && _queue.Count == 0 && _currentChunkBuffer is null)
+                    _completedNormally = true;
+                shouldAckEmpty = _queue.Count == 0 && _currentChunkBuffer is null && endOffset > 0;
+            }
+        }
+
+        ReleaseDataSignal();
+        if (shouldAckEmpty)
+            InvokeChunkConsumed(endOffset);
+    }
+
+    private void FailWithError(string errorMessage)
+    {
+        lock (_sync)
+        {
+            _error ??= new IOException(errorMessage);
+            _completed = true;
+            DrainAndReturnBuffersLocked();
+        }
+        CancelTokenQuietly();
+        ReleaseDataSignal();
+    }
+
+    public void Cancel(string? errorMessage = null, bool suppressCancelCallback = false)
+    {
+        bool shouldInvokeCallback;
+        lock (_sync)
+        {
+            bool wasCompletedNormally = _completedNormally;
+            _cancelled = true;
+            _completed = true;
+            if (!string.IsNullOrEmpty(errorMessage) && _error is null)
+                _error = new IOException(errorMessage);
+
+            DrainAndReturnBuffersLocked();
+            shouldInvokeCallback = !suppressCancelCallback && !wasCompletedNormally;
+        }
+
+        CancelTokenQuietly();
+        ReleaseDataSignal();
+
+        if (shouldInvokeCallback && Interlocked.Exchange(ref _cancelCallbackInvoked, 1) == 0)
+        {
+            try
+            {
+                _onCancelled?.Invoke();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void DrainAndReturnBuffersLocked()
+    {
+        if (_currentChunkBuffer is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_currentChunkBuffer);
+            _currentChunkBuffer = null;
+            _currentChunkLength = 0;
+            _currentChunkOffset = 0;
+            _currentChunkEndOffset = 0;
+        }
+
+        while (_queue.Count > 0)
+        {
+            var chunk = _queue.Dequeue();
+            ArrayPool<byte>.Shared.Return(chunk.Buffer);
+        }
+    }
+
+    private void CancelTokenQuietly()
+    {
+        lock (_ctsLock)
+        {
+            if (_ctsDisposed)
+                return;
+            try { _cancelCts.Cancel(); } catch { }
+        }
+    }
+
+    private void ReleaseDataSignal()
+    {
+        try
+        {
+            if (_dataAvailable.CurrentCount == 0)
+                _dataAvailable.Release();
+        }
+        catch
+        {
+        }
+    }
+
+    private void ReleaseSpaceSignal()
+    {
+        try
+        {
+            _spaceAvailable.Release();
+        }
+        catch
+        {
+        }
+    }
+
+    private void InvokeChunkConsumed(long endOffset)
+    {
+        if (endOffset <= 0 || _onChunkConsumed is null)
+            return;
+
+        try
+        {
+            _onChunkConsumed(endOffset);
+        }
+        catch
+        {
+        }
+    }
+
+    private void EnsureWatchdogStarted()
+    {
+        if (Interlocked.CompareExchange(ref _watchdogStarted, 1, 0) == 0)
+        {
+            _ = Task.Run(RunIdleCancelWatchdogAsync);
+        }
+    }
+
+    private async Task RunIdleCancelWatchdogAsync()
+    {
+        int pollMs = _idleAutoCancelMs > 0
+            ? Math.Min(IdleCancelCheckIntervalMs, Math.Max(50, _idleAutoCancelMs / 3))
+            : IdleCancelCheckIntervalMs;
+        try
+        {
+            while (!_cancelToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+            {
+                await Task.Delay(pollMs, _cancelToken).ConfigureAwait(false);
+
+                bool hasBuffered;
+                bool isDone;
+                lock (_sync)
+                {
+                    hasBuffered = _queue.Count > 0 || _currentChunkBuffer is not null;
+                    isDone = _completedNormally || _cancelled || _error is not null;
+                }
+
+                if (isDone)
+                    break;
+
+                long idleMs = Environment.TickCount64 - Volatile.Read(ref _lastReadTickMs);
+                if (hasBuffered && idleMs >= pollMs)
+                {
+                    if (idleMs >= IdleCancelCheckIntervalMs)
+                    {
+                        TryNudgeComStreamFinalization();
+                    }
+
+                    if (_idleAutoCancelMs > 0 && idleMs >= _idleAutoCancelMs && !isDone && Volatile.Read(ref _disposed) == 0)
+                    {
+                        Cancel("Transferência da área de transferência interrompida (consumidor inativo).", suppressCancelCallback: false);
+                        break;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
+    private void TryNudgeComStreamFinalization()
+    {
+        long now = Environment.TickCount64;
+        long last = Volatile.Read(ref _lastGcNudgeTickMs);
+        if (now - last < 2000)
+            return;
+        if (Interlocked.CompareExchange(ref _gcNudgeInFlight, 1, 0) != 0)
+            return;
+        if (Interlocked.CompareExchange(ref _lastGcNudgeTickMs, now, last) != last)
+        {
+            Interlocked.Exchange(ref _gcNudgeInFlight, 0);
+            return;
+        }
+
+        // Executa coleta determinística (sem compactação) + finalizadores em thread de fundo (nunca bloqueia
+        // o loop de leitura WebSocket) apenas quando há chunks ociosos/buffer cheio, garantindo que
+        // ManagedComStream liberado pelo Windows Explorer (IStream::Release) finalize e dispare fs_transfer_cancel.
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+                GC.WaitForPendingFinalizers();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _gcNudgeInFlight, 0);
+            }
+        });
     }
 
     public override bool CanRead => true;
@@ -1001,40 +1430,124 @@ internal sealed class RemoteClipboardPullStream : Stream
 
     public override int Read(byte[] buffer, int offset, int count)
     {
-        if (_error != null)
-            throw _error;
+        Volatile.Write(ref _lastReadTickMs, Environment.TickCount64);
 
         int totalCopied = 0;
         while (totalCopied < count)
         {
-            if (_currentChunkOffset < _currentChunk.Length)
+            byte[]? finishedBufferToReturn = null;
+            long finishedEndOffset = 0;
+            bool needWait = false;
+            bool reachedEof = false;
+            Exception? pendingError = null;
+
+            lock (_sync)
             {
-                int available = _currentChunk.Length - _currentChunkOffset;
-                int toCopy = Math.Min(available, count - totalCopied);
-                Array.Copy(_currentChunk, _currentChunkOffset, buffer, offset + totalCopied, toCopy);
-                _currentChunkOffset += toCopy;
-                totalCopied += toCopy;
-                _position += toCopy;
-                continue;
+                if (_error is not null)
+                {
+                    pendingError = _error;
+                }
+                else if (_cancelled)
+                {
+                    pendingError = new OperationCanceledException("Transferência cancelada.");
+                }
+                else
+                {
+                    if (_currentChunkBuffer is null && _queue.Count > 0)
+                    {
+                        var next = _queue.Dequeue();
+                        _currentChunkBuffer = next.Buffer;
+                        _currentChunkLength = next.Length;
+                        _currentChunkOffset = 0;
+                        _currentChunkEndOffset = next.EndOffset;
+                        ReleaseSpaceSignal();
+                    }
+
+                    if (_currentChunkBuffer is not null)
+                    {
+                        int available = _currentChunkLength - _currentChunkOffset;
+                        int toCopy = Math.Min(available, count - totalCopied);
+                        if (toCopy > 0)
+                        {
+                            Buffer.BlockCopy(_currentChunkBuffer, _currentChunkOffset, buffer, offset + totalCopied, toCopy);
+                            _currentChunkOffset += toCopy;
+                            totalCopied += toCopy;
+                            _position += toCopy;
+                        }
+
+                        if (_currentChunkOffset >= _currentChunkLength)
+                        {
+                            finishedBufferToReturn = _currentChunkBuffer;
+                            finishedEndOffset = _currentChunkEndOffset;
+                            _currentChunkBuffer = null;
+                            _currentChunkLength = 0;
+                            _currentChunkOffset = 0;
+                            _currentChunkEndOffset = 0;
+                            if (_completed && _queue.Count == 0)
+                                _completedNormally = true;
+                        }
+                    }
+                    else if (_completed)
+                    {
+                        _completedNormally = true;
+                        reachedEof = true;
+                    }
+                    else
+                    {
+                        needWait = true;
+                    }
+                }
             }
 
-            if (_chunks.IsCompleted)
+            if (finishedBufferToReturn is not null)
+            {
+                ArrayPool<byte>.Shared.Return(finishedBufferToReturn);
+                InvokeChunkConsumed(finishedEndOffset);
+            }
+
+            if (pendingError is not null)
+                throw pendingError;
+
+            if (reachedEof)
                 break;
 
-            if (!_chunks.TryTake(out var nextChunk, TimeSpan.FromSeconds(30)))
+            if (!needWait)
+                continue;
+
+            try
             {
-                if (_chunks.IsCompleted)
-                    break;
-                throw new IOException("Tempo limite excedido ao transferir arquivo da área de transferência remota.");
+                if (!_dataAvailable.Wait(TimeSpan.FromSeconds(30), _cancelToken))
+                {
+                    bool doneAfterTimeout;
+                    lock (_sync)
+                    {
+                        if (_error is not null)
+                            throw _error;
+                        doneAfterTimeout = _completed && _queue.Count == 0 && _currentChunkBuffer is null;
+                        if (doneAfterTimeout)
+                            _completedNormally = true;
+                    }
+                    if (doneAfterTimeout)
+                        break;
+                    throw new IOException("Tempo limite excedido ao transferir arquivo da área de transferência remota.");
+                }
             }
-
-            if (_error != null)
-                throw _error;
-
-            _currentChunk = nextChunk;
-            _currentChunkOffset = 0;
+            catch (OperationCanceledException)
+            {
+                lock (_sync)
+                {
+                    if (_error is not null)
+                        throw _error;
+                }
+                throw new IOException("Transferência da área de transferência remota cancelada.");
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new IOException("Transferência da área de transferência remota encerrada.");
+            }
         }
 
+        Volatile.Write(ref _lastReadTickMs, Environment.TickCount64);
         return totalCopied;
     }
 
@@ -1045,10 +1558,20 @@ internal sealed class RemoteClipboardPullStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            try { _chunks.CompleteAdding(); } catch { }
-            _chunks.Dispose();
+            // Cancel já consulta _completedNormally sob lock (_sync), suprimindo o callback em EOF normal.
+            Cancel(errorMessage: null, suppressCancelCallback: false);
+            lock (_ctsLock)
+            {
+                if (!_ctsDisposed)
+                {
+                    _ctsDisposed = true;
+                    try { _cancelCts.Dispose(); } catch { }
+                }
+            }
+            try { _dataAvailable.Dispose(); } catch { }
+            try { _spaceAvailable.Dispose(); } catch { }
         }
         base.Dispose(disposing);
     }

@@ -13,6 +13,10 @@ namespace SistecHub.Core;
 public static class RemotoSasCoordinator
 {
     const string GlobalEventName = @"Global\SistecHub.Remoto.SendSAS";
+    const string GlobalUserAgentActiveEventName = @"Global\SistecHub.Remoto.UserAgentActive";
+    const string GlobalRemoteSessionActiveEventName = @"Global\SistecHub.Remoto.SessionActive";
+    const string LocalUserAgentActiveEventName = @"Local\SistecHub.Remoto.UserAgentActive";
+    const string LocalRemoteSessionActiveEventName = @"Local\SistecHub.Remoto.SessionActive";
     const string SystemPolicyKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
     const string SoftwareSasValueName = "SoftwareSASGeneration";
 
@@ -27,14 +31,180 @@ public static class RemotoSasCoordinator
     const int TokenSessionId = 12;
     const uint CreateNoWindow = 0x08000000;
 
+    static readonly object SignalSync = new();
+    static EventWaitHandle? _userAgentActiveGlobalEvent;
+    static EventWaitHandle? _userAgentActiveLocalEvent;
+    static EventWaitHandle? _remoteSessionActiveGlobalEvent;
+    static EventWaitHandle? _remoteSessionActiveLocalEvent;
+
     static int _helperPid;
     static uint _helperSessionId = 0xFFFFFFFF;
+    static uint _userAppLaunchedSessionId = 0xFFFFFFFF;
+    static uint _observedShellSessionId = 0xFFFFFFFF;
+    static long _observedShellSinceTicks;
+    static long _lastHelperLaunchErrorLogTick;
     static volatile bool _suspendedForUpdate;
 
     public static int CurrentHelperProcessId => Volatile.Read(ref _helperPid);
 
     public static string GetHelperPidMutexName(int pid, bool global) =>
         (global ? @"Global\" : @"Local\") + $"SistecHub.Remoto.SystemHelper.Pid.{pid}";
+
+    public static Mutex? CreateWorldAccessibleMutex(string name, bool initiallyOwned, out bool createdNew)
+    {
+        createdNew = false;
+        try
+        {
+            var security = new MutexSecurity();
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                MutexRights.Modify | MutexRights.Synchronize | MutexRights.ReadPermissions,
+                AccessControlType.Allow));
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                MutexRights.Modify | MutexRights.Synchronize | MutexRights.ReadPermissions,
+                AccessControlType.Allow));
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                MutexRights.FullControl,
+                AccessControlType.Allow));
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                MutexRights.FullControl,
+                AccessControlType.Allow));
+
+            return MutexAcl.Create(initiallyOwned, name, out createdNew, security);
+        }
+        catch
+        {
+            try
+            {
+                return new Mutex(initiallyOwned, name, out createdNew);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    public static void SetUserAgentActiveSignal(bool active)
+    {
+        lock (SignalSync)
+        {
+            if (active)
+            {
+                _userAgentActiveGlobalEvent ??= TryCreateNamedManualEvent(GlobalUserAgentActiveEventName, initialState: true);
+                _userAgentActiveLocalEvent ??= TryCreateNamedManualEvent(LocalUserAgentActiveEventName, initialState: true);
+                try { _userAgentActiveGlobalEvent?.Set(); } catch { }
+                try { _userAgentActiveLocalEvent?.Set(); } catch { }
+            }
+            else
+            {
+                try { _userAgentActiveGlobalEvent?.Reset(); } catch { }
+                try { _userAgentActiveGlobalEvent?.Dispose(); } catch { }
+                _userAgentActiveGlobalEvent = null;
+
+                try { _userAgentActiveLocalEvent?.Reset(); } catch { }
+                try { _userAgentActiveLocalEvent?.Dispose(); } catch { }
+                _userAgentActiveLocalEvent = null;
+            }
+        }
+    }
+
+    public static bool IsUserAgentActiveOnMachine() =>
+        IsNamedEventSignaled(GlobalUserAgentActiveEventName)
+        || IsNamedEventSignaled(LocalUserAgentActiveEventName);
+
+    public static void SetRemoteSessionActiveSignal(bool active)
+    {
+        lock (SignalSync)
+        {
+            if (active)
+            {
+                _remoteSessionActiveGlobalEvent ??= TryCreateNamedManualEvent(GlobalRemoteSessionActiveEventName, initialState: true);
+                _remoteSessionActiveLocalEvent ??= TryCreateNamedManualEvent(LocalRemoteSessionActiveEventName, initialState: true);
+                try { _remoteSessionActiveGlobalEvent?.Set(); } catch { }
+                try { _remoteSessionActiveLocalEvent?.Set(); } catch { }
+            }
+            else
+            {
+                try { _remoteSessionActiveGlobalEvent?.Reset(); } catch { }
+                try { _remoteSessionActiveGlobalEvent?.Dispose(); } catch { }
+                _remoteSessionActiveGlobalEvent = null;
+
+                try { _remoteSessionActiveLocalEvent?.Reset(); } catch { }
+                try { _remoteSessionActiveLocalEvent?.Dispose(); } catch { }
+                _remoteSessionActiveLocalEvent = null;
+            }
+        }
+    }
+
+    public static bool IsRemoteSessionActiveOnMachine() =>
+        IsNamedEventSignaled(GlobalRemoteSessionActiveEventName)
+        || IsNamedEventSignaled(LocalRemoteSessionActiveEventName);
+
+    static EventWaitHandle? TryCreateNamedManualEvent(string name, bool initialState)
+    {
+        try
+        {
+            var security = new EventWaitHandleSecurity();
+            security.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize | EventWaitHandleRights.ReadPermissions,
+                AccessControlType.Allow));
+            security.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize | EventWaitHandleRights.ReadPermissions,
+                AccessControlType.Allow));
+            security.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                EventWaitHandleRights.FullControl,
+                AccessControlType.Allow));
+            security.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                EventWaitHandleRights.FullControl,
+                AccessControlType.Allow));
+
+            return EventWaitHandleAcl.Create(
+                initialState: initialState,
+                mode: EventResetMode.ManualReset,
+                name: name,
+                createdNew: out _,
+                eventSecurity: security);
+        }
+        catch
+        {
+            try
+            {
+                return new EventWaitHandle(initialState, EventResetMode.ManualReset, name);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    static bool IsNamedEventSignaled(string name)
+    {
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(name, out var evt))
+            {
+                using (evt)
+                {
+                    return evt.WaitOne(0);
+                }
+            }
+        }
+        catch
+        {
+            // Ignora se não existir ou inacessível.
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Suspende a recriação do processo auxiliar <c>--remoto-system-helper</c> e encerra a instância atual
@@ -141,6 +311,7 @@ public static class RemotoSasCoordinator
                     {
                         lastHelperCheckTicks = nowTicks;
                         EnsureSystemHelperRunningInActiveSession();
+                        EnsureInteractiveUserAppStartedIfLoggedOn(nowTicks);
                     }
 
                     bool triggered = false;
@@ -181,30 +352,131 @@ public static class RemotoSasCoordinator
         }
     }
 
+    static void EnsureInteractiveUserAppStartedIfLoggedOn(long nowTicks)
+    {
+        if (_suspendedForUpdate)
+            return;
+
+        try
+        {
+            var targetSession = TryGetTargetSessionId();
+            if (targetSession is null || targetSession.Value == 0)
+            {
+                _userAppLaunchedSessionId = 0xFFFFFFFF;
+                _observedShellSessionId = 0xFFFFFFFF;
+                _observedShellSinceTicks = 0;
+                return;
+            }
+
+            uint sessionId = targetSession.Value;
+            if (!InteractiveUserAppLauncher.HasLoggedOnUserWithShellInSession(sessionId))
+            {
+                if (_userAppLaunchedSessionId == sessionId)
+                    _userAppLaunchedSessionId = 0xFFFFFFFF;
+                if (_observedShellSessionId == sessionId)
+                {
+                    _observedShellSessionId = 0xFFFFFFFF;
+                    _observedShellSinceTicks = 0;
+                }
+                return;
+            }
+
+            if (SistecHubAppProcess.IsRunning(onlyInteractiveSession: true, includeSystemHelper: false))
+            {
+                _userAppLaunchedSessionId = sessionId;
+                return;
+            }
+
+            if (_userAppLaunchedSessionId == sessionId)
+            {
+                // Se já lançámos a aplicação nesta sessão anteriormente e ela já não está em execução,
+                // é porque o utilizador fechou-a explicitamente (ou foi encerrada). Não relançar em loop,
+                // mas permite detectar se o utilizador a abrir manualmente ou se houver novo login.
+                return;
+            }
+
+            if (_observedShellSessionId != sessionId)
+            {
+                _observedShellSessionId = sessionId;
+                _observedShellSinceTicks = nowTicks;
+            }
+
+            // Aguarda 3 segundos após o shell (explorer.exe) estar pronto para permitir que o CommonStartup
+            // inicie naturalmente primeiro; caso não tenha iniciado, o serviço garante a abertura na sessão.
+            if (nowTicks - _observedShellSinceTicks < 3_000)
+                return;
+
+            if (UpdateServiceCoordinator.IsServiceRecoveryLikelyUpdateRelated())
+                return;
+
+            var settings = AppSettingsStore.Load();
+            if (!AppSettingsStore.IsInitialSetupComplete(settings))
+                return;
+
+            if (InteractiveUserAppLauncher.TryLaunchMainAppInActiveSession(
+                    "garantia de inicialização na sessão do utilizador",
+                    forceMinimized: settings.IniciarMinimizado))
+            {
+                _userAppLaunchedSessionId = sessionId;
+            }
+        }
+        catch
+        {
+            // Ignora falhas transitórias de consulta de sessão.
+        }
+    }
+
     static uint? TryGetTargetSessionId()
     {
-        uint consoleSession = WTSGetActiveConsoleSessionId();
-        if (consoleSession is not 0xFFFFFFFF and not 0)
-            return consoleSession;
-
         if (WTSEnumerateSessions(IntPtr.Zero, 0, 1, out var sessionInfo, out var count))
         {
             try
             {
                 var iter = sessionInfo;
+                uint? activeWithUser = null;
+                uint? activeAny = null;
+                uint? connectedFallback = null;
                 for (int i = 0; i < count; i++)
                 {
                     var s = Marshal.PtrToStructure<WTS_SESSION_INFO>(iter);
                     iter = IntPtr.Add(iter, Marshal.SizeOf<WTS_SESSION_INFO>());
-                    if (s.SessionId != 0 && s.State == 0 /* WTSActive */)
-                        return (uint)s.SessionId;
+                    if (s.SessionId == 0)
+                        continue;
+
+                    uint sid = (uint)s.SessionId;
+                    if (s.State == 0 /* WTSActive */)
+                    {
+                        activeAny ??= sid;
+                        if (activeWithUser is null && InteractiveUserAppLauncher.HasLoggedOnUserWithShellInSession(sid))
+                            activeWithUser = sid;
+                    }
+                    else if (s.State == 1 /* WTSConnected */ && connectedFallback is null)
+                    {
+                        connectedFallback = sid;
+                    }
                 }
+
+                if (activeWithUser is not null)
+                    return activeWithUser;
+                if (activeAny is not null)
+                    return activeAny;
+
+                uint consoleSession = WTSGetActiveConsoleSessionId();
+                if (consoleSession is not 0xFFFFFFFF and not 0)
+                    return consoleSession;
+
+                if (connectedFallback is not null)
+                    return connectedFallback;
             }
             finally
             {
                 WTSFreeMemory(sessionInfo);
             }
         }
+
+        uint fallbackConsole = WTSGetActiveConsoleSessionId();
+        if (fallbackConsole is not 0xFFFFFFFF and not 0)
+            return fallbackConsole;
 
         return null;
     }
@@ -247,13 +519,17 @@ public static class RemotoSasCoordinator
 
             var mainExe = Path.Combine(dir, AppReleaseConfig.MainExeName);
             if (!File.Exists(mainExe))
+            {
+                LogHelperLaunchErrorThrottled($"Executável não encontrado para SystemHelper: {mainExe}");
                 return;
+            }
 
             if (!OpenProcessToken(
                     GetCurrentProcess(),
-                    TokenAssignPrimary | TokenDuplicate | TokenQuery | TokenAdjustDefault | TokenAdjustSessionId | MaximumAllowed,
+                    TokenAssignPrimary | TokenDuplicate | TokenQuery | TokenAdjustDefault | TokenAdjustSessionId,
                     out var currentToken))
             {
+                LogHelperLaunchErrorThrottled($"OpenProcessToken falhou ao iniciar SystemHelper (Win32 {Marshal.GetLastWin32Error()}).");
                 return;
             }
 
@@ -267,13 +543,17 @@ public static class RemotoSasCoordinator
                         TokenPrimary,
                         out var primaryToken))
                 {
+                    LogHelperLaunchErrorThrottled($"DuplicateTokenEx falhou ao iniciar SystemHelper (Win32 {Marshal.GetLastWin32Error()}).");
                     return;
                 }
 
                 try
                 {
                     if (!SetTokenInformation(primaryToken, TokenSessionId, ref sessionId, (uint)sizeof(uint)))
+                    {
+                        LogHelperLaunchErrorThrottled($"SetTokenInformation(TokenSessionId={sessionId}) falhou ao iniciar SystemHelper (Win32 {Marshal.GetLastWin32Error()}).");
                         return;
+                    }
 
                     var startupInfo = new STARTUPINFO
                     {
@@ -297,11 +577,16 @@ public static class RemotoSasCoordinator
                     {
                         _helperPid = procInfo.dwProcessId;
                         _helperSessionId = sessionId;
+                        ServiceLogWriter.Info("RemotoHelper", $"SystemHelper iniciado na sessão {sessionId} (PID {_helperPid}).");
 
                         if (procInfo.hProcess != IntPtr.Zero)
                             CloseHandle(procInfo.hProcess);
                         if (procInfo.hThread != IntPtr.Zero)
                             CloseHandle(procInfo.hThread);
+                    }
+                    else
+                    {
+                        LogHelperLaunchErrorThrottled($"CreateProcessAsUser falhou ao iniciar SystemHelper na sessão {sessionId} (Win32 {Marshal.GetLastWin32Error()}).");
                     }
                 }
                 finally
@@ -314,9 +599,20 @@ public static class RemotoSasCoordinator
                 CloseHandle(currentToken);
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignora falhas transitórias de sessão.
+            LogHelperLaunchErrorThrottled($"Exceção ao iniciar SystemHelper: {ex.Message}");
+        }
+    }
+
+    static void LogHelperLaunchErrorThrottled(string message)
+    {
+        long now = Environment.TickCount64;
+        long last = Volatile.Read(ref _lastHelperLaunchErrorLogTick);
+        if (last == 0 || now - last >= 30_000)
+        {
+            Volatile.Write(ref _lastHelperLaunchErrorLogTick, now);
+            ServiceLogWriter.Warn("RemotoHelper", message);
         }
     }
 
@@ -326,21 +622,48 @@ public static class RemotoSasCoordinator
         _helperPid = 0;
         _helperSessionId = 0xFFFFFFFF;
 
-        if (pid <= 0)
-            return;
+        if (pid > 0)
+        {
+            try
+            {
+                using var proc = Process.GetProcessById(pid);
+                if (!proc.HasExited)
+                {
+                    proc.Kill();
+                    proc.WaitForExit(2000);
+                }
+            }
+            catch
+            {
+                // Ignora se já tiver terminado.
+            }
+        }
 
+        // Garante também a limpeza de qualquer instância órfã de --remoto-system-helper
+        // (por exemplo, após reinício do serviço Windows).
         try
         {
-            using var proc = Process.GetProcessById(pid);
-            if (!proc.HasExited)
+            var currentPid = Environment.ProcessId;
+            foreach (var p in Process.GetProcessesByName("SistecHub"))
             {
-                proc.Kill();
-                proc.WaitForExit(2000);
+                try
+                {
+                    if (p.Id == currentPid || p.Id == pid || p.HasExited)
+                        continue;
+
+                    if (SistecHubAppProcess.IsSystemHelperProcess(p))
+                    {
+                        p.Kill();
+                        p.WaitForExit(1500);
+                    }
+                }
+                catch
+                {
+                }
             }
         }
         catch
         {
-            // Ignora se já tiver terminado.
         }
     }
 

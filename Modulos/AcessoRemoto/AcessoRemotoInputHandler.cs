@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using SistecHub.Core;
 
 namespace SistecHub.Modulos.AcessoRemoto;
@@ -51,10 +51,21 @@ internal static class AcessoRemotoInputHandler
         if (AcessoRemotoClientPriorityMonitor.IsClientActive)
             return;
 
-        if (AcessoRemotoSystemHelper.TrySendInputViaHelper(packet, activeX, activeY, activeW, activeH, out var helperCursorPacket))
+        if (TryExtractTargetCoordinates(packet, activeX, activeY, activeW, activeH, out int targetX, out int targetY))
+        {
+            AcessoRemotoClientPriorityMonitor.NotifyRemoteCursorMoved(targetX, targetY);
+        }
+
+        if (!AcessoRemotoSystemHelper.IsRunningAsSystemHelper
+            && AcessoRemotoSystemHelper.TrySendInputViaHelper(packet, activeX, activeY, activeW, activeH, out var helperCursorPacket))
         {
             if (helperCursorPacket != null && helperCursorPacket.Length >= 11)
             {
+                if (AcessoRemotoClientPriorityMonitor.IsClientActive)
+                    helperCursorPacket[1] |= 2;
+                else
+                    helperCursorPacket[1] = (byte)(helperCursorPacket[1] & ~2);
+
                 AcessoRemotoAgentService.SendCursorPacket(helperCursorPacket);
             }
             else
@@ -65,6 +76,84 @@ internal static class AcessoRemotoInputHandler
         }
 
         HandleInputPacketDirect(packet, activeX, activeY, activeW, activeH);
+    }
+
+    static bool TryExtractTargetCoordinates(
+        ReadOnlySpan<byte> packet,
+        int activeX,
+        int activeY,
+        int activeW,
+        int activeH,
+        out int targetX,
+        out int targetY)
+    {
+        targetX = 0;
+        targetY = 0;
+
+        if (packet.Length < 2 || packet[0] != AcessoRemotoProtocol.OpInput)
+            return false;
+
+        byte subType = packet[1];
+        var payload = packet[2..];
+        float normX;
+        float normY;
+
+        switch (subType)
+        {
+            case AcessoRemotoProtocol.InputMouseMove:
+                if (payload.Length < 8)
+                    return false;
+                normX = BinaryPrimitives.ReadSingleBigEndian(payload[0..4]);
+                normY = BinaryPrimitives.ReadSingleBigEndian(payload[4..8]);
+                break;
+
+            case AcessoRemotoProtocol.InputMouseDown:
+            case AcessoRemotoProtocol.InputMouseUp:
+                if (payload.Length < 9)
+                    return false;
+                normX = BinaryPrimitives.ReadSingleBigEndian(payload[1..5]);
+                normY = BinaryPrimitives.ReadSingleBigEndian(payload[5..9]);
+                break;
+
+            case AcessoRemotoProtocol.InputMouseWheel:
+                if (payload.Length < 12)
+                    return false;
+                normX = BinaryPrimitives.ReadSingleBigEndian(payload[4..8]);
+                normY = BinaryPrimitives.ReadSingleBigEndian(payload[8..12]);
+                break;
+
+            default:
+                return false;
+        }
+
+        ComputeTargetCoordinates(activeX, activeY, activeW, activeH, normX, normY, out targetX, out targetY);
+        return true;
+    }
+
+    static void ComputeTargetCoordinates(
+        int activeX,
+        int activeY,
+        int activeW,
+        int activeH,
+        float normX,
+        float normY,
+        out int targetX,
+        out int targetY)
+    {
+        if (float.IsNaN(normX) || float.IsInfinity(normX))
+            normX = 0f;
+        if (float.IsNaN(normY) || float.IsInfinity(normY))
+            normY = 0f;
+
+        normX = Math.Clamp(normX, 0f, 1f);
+        normY = Math.Clamp(normY, 0f, 1f);
+
+        targetX = activeW > 1
+            ? activeX + (int)Math.Round((double)normX * (activeW - 1))
+            : activeX;
+        targetY = activeH > 1
+            ? activeY + (int)Math.Round((double)normY * (activeH - 1))
+            : activeY;
     }
 
     public static void HandleInputPacketDirect(
@@ -198,16 +287,7 @@ internal static class AcessoRemotoInputHandler
     {
         AcessoRemotoScreenCapturer.AttachToInteractiveDesktop();
 
-        if (float.IsNaN(normX) || float.IsInfinity(normX))
-            normX = 0f;
-        if (float.IsNaN(normY) || float.IsInfinity(normY))
-            normY = 0f;
-
-        normX = Math.Clamp(normX, 0f, 1f);
-        normY = Math.Clamp(normY, 0f, 1f);
-
-        int targetX = (int)(activeX + (double)normX * activeW);
-        int targetY = (int)(activeY + (double)normY * activeH);
+        ComputeTargetCoordinates(activeX, activeY, activeW, activeH, normX, normY, out int targetX, out int targetY);
 
         // Mapeia coordenadas absolutas normalizadas (0..65535) sobre o desktop virtual para o SendInput
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -217,8 +297,8 @@ internal static class AcessoRemotoInputHandler
         if (vw <= 1) vw = Math.Max(1, GetSystemMetrics(SM_CXSCREEN));
         if (vh <= 1) vh = Math.Max(1, GetSystemMetrics(SM_CYSCREEN));
 
-        int absX = (int)Math.Round((targetX - vx) * 65535.0 / Math.Max(1, vw - 1));
-        int absY = (int)Math.Round((targetY - vy) * 65535.0 / Math.Max(1, vh - 1));
+        int absX = (int)(((long)(targetX - vx) * 65536 + vw / 2) / Math.Max(1, vw));
+        int absY = (int)(((long)(targetY - vy) * 65536 + vh / 2) / Math.Max(1, vh));
         absX = Math.Clamp(absX, 0, 65535);
         absY = Math.Clamp(absY, 0, 65535);
 
@@ -226,13 +306,15 @@ internal static class AcessoRemotoInputHandler
         AcessoRemotoClientPriorityMonitor.NotifyRemoteCursorMoved(targetX, targetY);
 
         // Dispara movimento absoluto real para que o Windows despache WM_MOUSEMOVE e WM_SETCURSOR para a janela sob o cursor
-        SendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, absX, absY, 0);
-        SetCursorPos(targetX, targetY);
+        if (SendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, absX, absY, 0) == 0)
+        {
+            SetCursorPos(targetX, targetY);
+        }
 
         AcessoRemotoAgentService.NotifyRemoteCursorPositionChanged(activeX, activeY, activeW, activeH);
     }
 
-    static void SendMouse(uint flags, int dx, int dy, uint mouseData)
+    static uint SendMouse(uint flags, int dx, int dy, uint mouseData)
     {
         AcessoRemotoScreenCapturer.AttachToInteractiveDesktop();
 
@@ -253,7 +335,7 @@ internal static class AcessoRemotoInputHandler
             },
         };
 
-        SendInput(1, ref input, Marshal.SizeOf<INPUT>());
+        return SendInput(1, ref input, Marshal.SizeOf<INPUT>());
     }
 
     static bool IsExtendedKey(ushort vk) => vk switch
@@ -297,29 +379,75 @@ internal static class AcessoRemotoInputHandler
 
     public static (bool Success, string ErrorMessage) BlockUserInput(bool block)
     {
-        if (AcessoRemotoSystemHelper.TryBlockInputViaHelper(block, out bool helperOk) && helperOk)
-            return (true, "");
+        if (!block)
+        {
+            AcessoRemotoClientPriorityMonitor.SetUserBlockedLocally(false);
+        }
+
+        if (!AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+        {
+            if (AcessoRemotoSystemHelper.TryBlockInputViaHelper(block, out bool helperOk, out string helperErr))
+            {
+                if (helperOk)
+                {
+                    if (!block)
+                    {
+                        AcessoRemotoPhysicalInputBlocker.SetBlocked(false);
+                    }
+                    return (true, "");
+                }
+
+                if (!block)
+                {
+                    AcessoRemotoPhysicalInputBlocker.SetBlocked(false);
+                }
+                return (false, string.IsNullOrWhiteSpace(helperErr)
+                    ? "Falha ao alterar bloqueio de entrada no helper do sistema."
+                    : helperErr);
+            }
+
+            if (!block)
+            {
+                AcessoRemotoPhysicalInputBlocker.SetBlocked(false);
+                return (true, "");
+            }
+
+            if (!IsCurrentProcessElevatedOrSystem())
+            {
+                return (false, "Não foi possível bloquear a entrada: o helper elevado do serviço SistecHub não respondeu. Verifique se o serviço SistecHubService está em execução.");
+            }
+        }
 
         return BlockUserInputDirect(block);
     }
 
-    public static (bool Success, string ErrorMessage) BlockUserInputDirect(bool block)
+    internal static bool IsCurrentProcessElevatedOrSystem()
     {
-        AcessoRemotoScreenCapturer.AttachToInteractiveDesktop();
+        if (!OperatingSystem.IsWindows())
+            return false;
+
         try
         {
-            if (!BlockInput(block))
-            {
-                int err = Marshal.GetLastWin32Error();
-                var winEx = new Win32Exception(err);
-                return (false, $"BlockInput falhou (requer privilégios de Administrador): {winEx.Message}");
-            }
-            return (true, "");
+            using var identity = WindowsIdentity.GetCurrent();
+            if (identity.IsSystem)
+                return true;
+            var principal = new WindowsPrincipal(identity);
+            return principal.IsInRole(WindowsBuiltInRole.Administrator);
         }
-        catch (Exception ex)
+        catch
         {
-            return (false, ex.Message);
+            return false;
         }
+    }
+
+    public static (bool Success, string ErrorMessage) BlockUserInputDirect(bool block)
+    {
+        if (!block)
+        {
+            AcessoRemotoClientPriorityMonitor.SetUserBlockedLocally(false);
+        }
+
+        return AcessoRemotoPhysicalInputBlocker.SetBlocked(block);
     }
 
     public static void ExecuteQuickAction(string? action)
@@ -336,7 +464,8 @@ internal static class AcessoRemotoInputHandler
                     break;
 
                 case "taskmgr":
-                    Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
+                    if (!AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+                        Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
                     break;
 
                 case "lock":
@@ -351,7 +480,8 @@ internal static class AcessoRemotoInputHandler
                     break;
 
                 case "cmd":
-                    Process.Start(new ProcessStartInfo("cmd.exe", "/c start cmd.exe") { UseShellExecute = true });
+                    if (!AcessoRemotoSystemHelper.IsRunningAsSystemHelper)
+                        Process.Start(new ProcessStartInfo("cmd.exe", "/c start cmd.exe") { UseShellExecute = true });
                     break;
 
                 case "reboot":
@@ -445,10 +575,6 @@ internal static class AcessoRemotoInputHandler
 
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool SetCursorPos(int X, int Y);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    static extern bool BlockInput([MarshalAs(UnmanagedType.Bool)] bool fBlockIt);
 
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool LockWorkStation();

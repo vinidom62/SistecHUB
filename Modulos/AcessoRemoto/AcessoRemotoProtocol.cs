@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Text;
 using System.Text.Json.Serialization;
 
 namespace SistecHub.Modulos.AcessoRemoto;
@@ -7,6 +10,31 @@ internal static class AcessoRemotoProtocol
     public const byte OpFrame = 0x01; // Host -> Viewer (Screen Frame)
     public const byte OpInput = 0x02; // Viewer -> Host (Input Event)
     public const byte OpCursor = 0x03; // Host -> Viewer (Cursor Update: shape, coords, client active)
+    public const byte OpFrameTiles = 0x04; // Host -> Viewer (Dirty Tiles Screen Frame)
+    public const byte OpFileChunk = 0x05; // Bidirectional (Binary File/Clipboard Chunk)
+    public const byte OpPing = 0x06; // Viewer -> Host (Latency Probe)
+    public const byte OpPong = 0x07; // Host -> Viewer (Latency Echo)
+    public const byte OpFileAck = 0x08; // Bidirectional (Binary File/Clipboard Chunk ACK + RTT Telemetry)
+    public const byte OpAudio = 0x09; // Host -> Viewer (Audio Stream Packet)
+
+    public const byte AudioCodecPcm16 = 0x01;
+    public const byte AudioCodecImaAdpcm = 0x02;
+    public const byte AudioCodecOpus = 0x03;
+
+    public const int DefaultAudioSampleRate = 48000;
+    public const int DefaultAudioChannels = 2;
+    public const int DefaultAudioFrameMs = 20;
+    public const int DefaultAudioSamplesPerChannel = (DefaultAudioSampleRate * DefaultAudioFrameMs) / 1000; // 960
+
+    public const byte FileSubTypeUpload = 0x01;
+    public const byte FileSubTypeDownload = 0x02;
+    public const byte FileSubTypeClipboard = 0x03;
+
+    public const byte FileFlagIsLast = 0x01;
+    public const byte FileFlagSuppressList = 0x02;
+    public const byte FileFlagAutoExtract = 0x04;
+
+    public const byte FileAckFlagUserInputActive = 0x01;
 
     public const byte InputMouseMove = 0x01;
     public const byte InputMouseDown = 0x02;
@@ -47,6 +75,11 @@ internal static class AcessoRemotoProtocol
     public const string TypeFsUploadChunk = "fs_upload_chunk";
     public const string TypeFsDelete = "fs_delete";
     public const string TypeFsMkdir = "fs_mkdir";
+    public const string TypeFsTransferCancel = "fs_transfer_cancel";
+    public const string TypeVideoSettings = "video_settings";
+    public const string TypeVideoSettingsStatus = "video_settings_status";
+    public const string TypeAudioSettings = "audio_settings";
+    public const string TypeAudioSettingsStatus = "audio_settings_status";
     public const string TypeConfigUpdated = "config_updated";
 
     public const string TypeClipboardText = "clipboard_text";
@@ -55,8 +88,465 @@ internal static class AcessoRemotoProtocol
     public const string TypeClipboardFileChunk = "clipboard_file_chunk";
 
     public const string TypeCursorUpdate = "cursor_update";
+    public const string TypeLatencyPing = "latency_ping";
+    public const string TypeLatencyPong = "latency_pong";
 
-    public const int DefaultFileChunkSize = 256 * 1024; // 256 KB
+    public const int DefaultFileChunkSize = 64 * 1024; // 64 KB (modo reserva / canal principal)
+    public const int DedicatedFileChunkSize = 256 * 1024; // 256 KB (canal dedicado de arquivos)
+    public const int DedicatedWebSocketBufferSize = 260 * 1024; // 260 KB (acomoda chunk 256 KB + cabeçalho em 1 syscall)
+    public const int BinaryFileChunkHeaderSize = 31;
+    public const int BinaryFileAckHeaderSize = 17;
+    public const int BinaryAudioHeaderSize = 11;
+
+    public static float ComputeManualVideoScaleFactor(int quality, float? requestedScale = null)
+    {
+        if (requestedScale.HasValue && !float.IsNaN(requestedScale.Value) && !float.IsInfinity(requestedScale.Value))
+            return Math.Clamp(requestedScale.Value, 0.50f, 1.0f);
+
+        if (quality <= 30)
+            return 0.70f;
+        if (quality <= 45)
+            return 0.85f;
+        return 1.0f;
+    }
+
+    public static Uri BuildFileChannelUri(Uri mainUri)
+    {
+        var path = mainUri.AbsolutePath.TrimEnd('/');
+        if (!path.EndsWith("/remoto-ws", StringComparison.OrdinalIgnoreCase) &&
+            !path.EndsWith("/ws", StringComparison.OrdinalIgnoreCase))
+        {
+            return mainUri;
+        }
+
+        var builder = new UriBuilder(mainUri)
+        {
+            Path = path + "-file"
+        };
+        if (mainUri.IsDefaultPort)
+            builder.Port = -1;
+        return builder.Uri;
+    }
+
+    public static byte[] BuildBinaryFileChunkPacket(
+        byte subType,
+        bool isLast,
+        bool suppressList,
+        bool autoExtract,
+        long offset,
+        long totalSize,
+        int fileIndex,
+        string? transferId,
+        string? pathOrName,
+        ReadOnlySpan<byte> payload)
+    {
+        int totalLen = ComputeBinaryFileChunkPacketLength(transferId, pathOrName, payload.Length, out int tidLen, out int pathLen);
+        var packet = new byte[totalLen];
+        WriteBinaryFileChunkPacket(
+            packet.AsSpan(),
+            subType,
+            isLast,
+            suppressList,
+            autoExtract,
+            offset,
+            totalSize,
+            fileIndex,
+            transferId,
+            tidLen,
+            pathOrName,
+            pathLen,
+            payload);
+        return packet;
+    }
+
+    /// <summary>
+    /// Monta um pacote binário OpFileChunk em um buffer alugado de <see cref="ArrayPool{T}.Shared"/>,
+    /// evitando alocações na Large Object Heap (LOH) para chunks de 256 KB.
+    /// O chamador DEVE devolver <c>Buffer</c> ao <see cref="ArrayPool{T}.Shared"/> após o envio.
+    /// </summary>
+    public static (byte[] Buffer, int Length) RentAndBuildBinaryFileChunkPacket(
+        byte subType,
+        bool isLast,
+        bool suppressList,
+        bool autoExtract,
+        long offset,
+        long totalSize,
+        int fileIndex,
+        string? transferId,
+        string? pathOrName,
+        ReadOnlySpan<byte> payload)
+    {
+        int totalLen = ComputeBinaryFileChunkPacketLength(transferId, pathOrName, payload.Length, out int tidLen, out int pathLen);
+        var buffer = ArrayPool<byte>.Shared.Rent(totalLen);
+        WriteBinaryFileChunkPacket(
+            buffer.AsSpan(0, totalLen),
+            subType,
+            isLast,
+            suppressList,
+            autoExtract,
+            offset,
+            totalSize,
+            fileIndex,
+            transferId,
+            tidLen,
+            pathOrName,
+            pathLen,
+            payload);
+        return (buffer, totalLen);
+    }
+
+    private static int ComputeBinaryFileChunkPacketLength(
+        string? transferId,
+        string? pathOrName,
+        int payloadLength,
+        out int tidLen,
+        out int pathLen)
+    {
+        tidLen = string.IsNullOrEmpty(transferId)
+            ? 0
+            : Math.Min(Encoding.UTF8.GetByteCount(transferId), ushort.MaxValue);
+        pathLen = string.IsNullOrEmpty(pathOrName)
+            ? 0
+            : Math.Min(Encoding.UTF8.GetByteCount(pathOrName), ushort.MaxValue);
+        return BinaryFileChunkHeaderSize + tidLen + pathLen + payloadLength;
+    }
+
+    private static void WriteBinaryFileChunkPacket(
+        Span<byte> span,
+        byte subType,
+        bool isLast,
+        bool suppressList,
+        bool autoExtract,
+        long offset,
+        long totalSize,
+        int fileIndex,
+        string? transferId,
+        int tidLen,
+        string? pathOrName,
+        int pathLen,
+        ReadOnlySpan<byte> payload)
+    {
+        span[0] = OpFileChunk;
+        span[1] = subType;
+        byte flags = 0;
+        if (isLast) flags |= FileFlagIsLast;
+        if (suppressList) flags |= FileFlagSuppressList;
+        if (autoExtract) flags |= FileFlagAutoExtract;
+        span[2] = flags;
+        BinaryPrimitives.WriteInt64BigEndian(span.Slice(3, 8), offset);
+        BinaryPrimitives.WriteInt64BigEndian(span.Slice(11, 8), totalSize);
+        BinaryPrimitives.WriteInt32BigEndian(span.Slice(19, 4), fileIndex);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(23, 2), (ushort)tidLen);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(25, 2), (ushort)pathLen);
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(27, 4), (uint)payload.Length);
+
+        int pos = BinaryFileChunkHeaderSize;
+        if (tidLen > 0 && !string.IsNullOrEmpty(transferId))
+        {
+            if (Encoding.UTF8.GetByteCount(transferId) == tidLen)
+            {
+                Encoding.UTF8.GetBytes(transferId.AsSpan(), span.Slice(pos, tidLen));
+            }
+            else
+            {
+                Encoding.UTF8.GetBytes(transferId).AsSpan(0, tidLen).CopyTo(span.Slice(pos, tidLen));
+            }
+            pos += tidLen;
+        }
+        if (pathLen > 0 && !string.IsNullOrEmpty(pathOrName))
+        {
+            if (Encoding.UTF8.GetByteCount(pathOrName) == pathLen)
+            {
+                Encoding.UTF8.GetBytes(pathOrName.AsSpan(), span.Slice(pos, pathLen));
+            }
+            else
+            {
+                Encoding.UTF8.GetBytes(pathOrName).AsSpan(0, pathLen).CopyTo(span.Slice(pos, pathLen));
+            }
+            pos += pathLen;
+        }
+        if (!payload.IsEmpty)
+        {
+            payload.CopyTo(span.Slice(pos, payload.Length));
+        }
+    }
+
+    public static bool TryParseBinaryFileChunkPacket(
+        ReadOnlySpan<byte> packet,
+        out byte subType,
+        out bool isLast,
+        out bool suppressList,
+        out bool autoExtract,
+        out long offset,
+        out long totalSize,
+        out int fileIndex,
+        out string transferId,
+        out string pathOrName,
+        out ReadOnlySpan<byte> payload)
+    {
+        if (!TryParseBinaryFileChunkPacketSlice(
+                packet,
+                out subType,
+                out isLast,
+                out suppressList,
+                out autoExtract,
+                out offset,
+                out totalSize,
+                out fileIndex,
+                out transferId,
+                out pathOrName,
+                out int payloadOffset,
+                out int payloadLength))
+        {
+            payload = default;
+            return false;
+        }
+
+        payload = packet.Slice(payloadOffset, payloadLength);
+        return true;
+    }
+
+    public static bool TryParseBinaryFileChunkPacketSlice(
+        ReadOnlySpan<byte> packet,
+        out byte subType,
+        out bool isLast,
+        out bool suppressList,
+        out bool autoExtract,
+        out long offset,
+        out long totalSize,
+        out int fileIndex,
+        out string transferId,
+        out string pathOrName,
+        out int payloadOffset,
+        out int payloadLength)
+    {
+        subType = 0;
+        isLast = false;
+        suppressList = false;
+        autoExtract = false;
+        offset = 0;
+        totalSize = 0;
+        fileIndex = -1;
+        transferId = "";
+        pathOrName = "";
+        payloadOffset = 0;
+        payloadLength = 0;
+
+        if (packet.Length < BinaryFileChunkHeaderSize || packet[0] != OpFileChunk)
+            return false;
+
+        subType = packet[1];
+        byte flags = packet[2];
+        isLast = (flags & FileFlagIsLast) != 0;
+        suppressList = (flags & FileFlagSuppressList) != 0;
+        autoExtract = (flags & FileFlagAutoExtract) != 0;
+        offset = BinaryPrimitives.ReadInt64BigEndian(packet.Slice(3, 8));
+        totalSize = BinaryPrimitives.ReadInt64BigEndian(packet.Slice(11, 8));
+        fileIndex = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(19, 4));
+        ushort tidLen = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(23, 2));
+        ushort pathLen = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(25, 2));
+        uint dataLen = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(27, 4));
+
+        long expectedLen = (long)BinaryFileChunkHeaderSize + tidLen + pathLen + dataLen;
+        if (dataLen > int.MaxValue || packet.Length < expectedLen)
+            return false;
+
+        int pos = BinaryFileChunkHeaderSize;
+        if (tidLen > 0)
+        {
+            transferId = Encoding.UTF8.GetString(packet.Slice(pos, tidLen));
+            pos += tidLen;
+        }
+        if (pathLen > 0)
+        {
+            pathOrName = Encoding.UTF8.GetString(packet.Slice(pos, pathLen));
+            pos += pathLen;
+        }
+        payloadOffset = pos;
+        payloadLength = (int)dataLen;
+        return true;
+    }
+
+    /// <summary>
+    /// Lê apenas o <c>transfer_id</c> do cabeçalho de um pacote binário <see cref="OpFileChunk"/>,
+    /// sem alocar ou copiar o payload. Útil para descartar pacotes de transferências já canceladas
+    /// antes de alugar buffers no <see cref="ArrayPool{T}.Shared"/>.
+    /// </summary>
+    public static bool TryPeekBinaryFileChunkTransferId(ReadOnlySpan<byte> packet, out string transferId)
+    {
+        transferId = "";
+        if (packet.Length < BinaryFileChunkHeaderSize || packet[0] != OpFileChunk)
+            return false;
+
+        ushort tidLen = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(23, 2));
+        if (tidLen == 0)
+            return false;
+
+        if (packet.Length < BinaryFileChunkHeaderSize + tidLen)
+            return false;
+
+        transferId = Encoding.UTF8.GetString(packet.Slice(BinaryFileChunkHeaderSize, tidLen));
+        return true;
+    }
+
+    public static byte[] BuildBinaryFileAckPacket(
+        byte subType,
+        bool userInputActive,
+        long ackedOffset,
+        int rttMs,
+        int baselineRttMs,
+        string? transferId)
+    {
+        var tidBytes = string.IsNullOrEmpty(transferId) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(transferId);
+        int tidLen = Math.Min(tidBytes.Length, ushort.MaxValue);
+        int totalLen = BinaryFileAckHeaderSize + tidLen;
+
+        var packet = new byte[totalLen];
+        var span = packet.AsSpan();
+        span[0] = OpFileAck;
+        span[1] = subType;
+        span[2] = userInputActive ? FileAckFlagUserInputActive : (byte)0;
+        BinaryPrimitives.WriteInt64BigEndian(span.Slice(3, 8), Math.Max(0L, ackedOffset));
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(11, 2), (ushort)Math.Clamp(rttMs, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(13, 2), (ushort)Math.Clamp(baselineRttMs, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(15, 2), (ushort)tidLen);
+
+        if (tidLen > 0)
+        {
+            tidBytes.AsSpan(0, tidLen).CopyTo(span.Slice(BinaryFileAckHeaderSize, tidLen));
+        }
+
+        return packet;
+    }
+
+    public static bool TryParseBinaryFileAckPacket(
+        ReadOnlySpan<byte> packet,
+        out byte subType,
+        out bool userInputActive,
+        out long ackedOffset,
+        out int rttMs,
+        out int baselineRttMs,
+        out string transferId)
+    {
+        subType = 0;
+        userInputActive = false;
+        ackedOffset = 0;
+        rttMs = 0;
+        baselineRttMs = 0;
+        transferId = "";
+
+        if (packet.Length < BinaryFileAckHeaderSize || packet[0] != OpFileAck)
+            return false;
+
+        subType = packet[1];
+        userInputActive = (packet[2] & FileAckFlagUserInputActive) != 0;
+        ackedOffset = BinaryPrimitives.ReadInt64BigEndian(packet.Slice(3, 8));
+        rttMs = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(11, 2));
+        baselineRttMs = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(13, 2));
+        ushort tidLen = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(15, 2));
+
+        if (packet.Length < BinaryFileAckHeaderSize + tidLen)
+            return false;
+
+        if (tidLen > 0)
+        {
+            transferId = Encoding.UTF8.GetString(packet.Slice(BinaryFileAckHeaderSize, tidLen));
+        }
+
+        return true;
+    }
+
+    public static byte[] BuildBinaryAudioPacket(
+        byte codec,
+        byte channels,
+        ushort sampleRate,
+        uint sequence,
+        ushort samplesPerChannel,
+        ReadOnlySpan<byte> payload)
+    {
+        int totalLen = BinaryAudioHeaderSize + payload.Length;
+        var packet = new byte[totalLen];
+        WriteBinaryAudioPacket(packet.AsSpan(), codec, channels, sampleRate, sequence, samplesPerChannel, payload);
+        return packet;
+    }
+
+    /// <summary>
+    /// Monta um pacote binário <see cref="OpAudio"/> em um buffer alugado de <see cref="ArrayPool{T}.Shared"/>.
+    /// O chamador DEVE devolver <c>Buffer</c> ao <see cref="ArrayPool{T}.Shared"/> após o envio.
+    /// </summary>
+    public static (byte[] Buffer, int Length) RentAndBuildBinaryAudioPacket(
+        byte codec,
+        byte channels,
+        ushort sampleRate,
+        uint sequence,
+        ushort samplesPerChannel,
+        ReadOnlySpan<byte> payload)
+    {
+        int totalLen = BinaryAudioHeaderSize + payload.Length;
+        var buffer = ArrayPool<byte>.Shared.Rent(totalLen);
+        WriteBinaryAudioPacket(buffer.AsSpan(0, totalLen), codec, channels, sampleRate, sequence, samplesPerChannel, payload);
+        return (buffer, totalLen);
+    }
+
+    private static void WriteBinaryAudioPacket(
+        Span<byte> span,
+        byte codec,
+        byte channels,
+        ushort sampleRate,
+        uint sequence,
+        ushort samplesPerChannel,
+        ReadOnlySpan<byte> payload)
+    {
+        span[0] = OpAudio;
+        span[1] = codec;
+        span[2] = channels;
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(3, 2), sampleRate);
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(5, 4), sequence);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(9, 2), samplesPerChannel);
+        if (!payload.IsEmpty)
+        {
+            payload.CopyTo(span.Slice(BinaryAudioHeaderSize, payload.Length));
+        }
+    }
+
+    public static bool TryParseBinaryAudioPacketSlice(
+        ReadOnlySpan<byte> packet,
+        out byte codec,
+        out byte channels,
+        out ushort sampleRate,
+        out uint sequence,
+        out ushort samplesPerChannel,
+        out int payloadOffset,
+        out int payloadLength)
+    {
+        codec = 0;
+        channels = 0;
+        sampleRate = 0;
+        sequence = 0;
+        samplesPerChannel = 0;
+        payloadOffset = 0;
+        payloadLength = 0;
+
+        if (packet.Length <= BinaryAudioHeaderSize || packet[0] != OpAudio)
+            return false;
+
+        codec = packet[1];
+        channels = packet[2];
+        sampleRate = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(3, 2));
+        sequence = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(5, 4));
+        samplesPerChannel = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(9, 2));
+
+        if (channels is < 1 or > 2)
+            return false;
+        if (sampleRate is < 8000 or > 48000)
+            return false;
+        if (samplesPerChannel == 0)
+            return false;
+
+        payloadOffset = BinaryAudioHeaderSize;
+        payloadLength = packet.Length - BinaryAudioHeaderSize;
+        return payloadLength > 0;
+    }
 }
 
 internal enum RemoteCursorType : byte
@@ -314,5 +804,55 @@ internal sealed class AcessoRemotoMessage
     [JsonPropertyName("client_active")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? ClientActive { get; set; }
+
+    // Negociação de capacidades (Fase 2)
+    [JsonPropertyName("supports_tiles")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SupportsTiles { get; set; }
+
+    [JsonPropertyName("supports_binary_files")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SupportsBinaryFiles { get; set; }
+
+    [JsonPropertyName("supports_file_flow_control")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SupportsFileFlowControl { get; set; }
+
+    [JsonPropertyName("supports_video_settings")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SupportsVideoSettings { get; set; }
+
+    [JsonPropertyName("supports_audio")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SupportsAudio { get; set; }
+
+    [JsonPropertyName("audio_enabled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AudioEnabled { get; set; }
+
+    [JsonPropertyName("audio_available")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AudioAvailable { get; set; }
+
+    [JsonPropertyName("ts")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Timestamp { get; set; }
+
+    // Controle de qualidade de imagem e taxa de quadros (FPS)
+    [JsonPropertyName("quality_auto")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? QualityAuto { get; set; }
+
+    [JsonPropertyName("quality")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Quality { get; set; }
+
+    [JsonPropertyName("fps")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Fps { get; set; }
+
+    [JsonPropertyName("scale_factor")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public float? ScaleFactor { get; set; }
 }
 

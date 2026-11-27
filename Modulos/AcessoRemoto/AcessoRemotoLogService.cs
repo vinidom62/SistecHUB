@@ -16,6 +16,26 @@ public static class AcessoRemotoLogService
     const string LogEndpointUrl = "https://angelus.sisteconsultoria.com.br/angelus/plugins/sistechub/front/api.php/remote-access/logs";
     const string AppToken = "HIdUB6NQVzatXVpLNlQCSZAUKtMhVQm97mRHErZ8";
 
+    /// <summary>
+    /// Desativa o envio real de logs para o Angelus/GLPI durante a execução de testes automatizados.
+    /// </summary>
+    internal static volatile bool SuppressSending;
+
+    internal static bool ShouldSendForServerUrl(string? serverUrl)
+    {
+        if (SuppressSending)
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(serverUrl)
+            && Uri.TryCreate(serverUrl.Trim(), UriKind.Absolute, out var uri)
+            && uri.IsLoopback)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     static readonly HttpClient _httpClient = new HttpClient
     {
         Timeout = TimeSpan.FromSeconds(10)
@@ -29,7 +49,7 @@ public static class AcessoRemotoLogService
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(targetId))
+            if (SuppressSending || string.IsNullOrWhiteSpace(targetId))
                 return;
 
             var formattedTargetId = AcessoRemotoAgentService.FormatId(targetId);

@@ -54,18 +54,18 @@ public static class WindowsServiceGuard
         if (IsRunning())
             return;
 
-        if (UpdateServiceCoordinator.IsServiceRecoveryLikelyUpdateRelated())
-        {
-            ServiceLogWriter.Info("App", "Serviço indisponível durante recuperação de actualização — a aguardar.");
+        var isSilent = Environment.GetCommandLineArgs().Any(a =>
+            string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(a, "--startup", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(a, "-minimized", StringComparison.OrdinalIgnoreCase));
 
-            var isSilent = Environment.GetCommandLineArgs().Any(a =>
-                string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(a, "--startup", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(a, "-minimized", StringComparison.OrdinalIgnoreCase));
+        if (UpdateServiceCoordinator.IsServiceRecoveryLikelyUpdateRelated() || isSilent)
+        {
+            ServiceLogWriter.Info("App", "Serviço ainda não em execução durante arranque — a aguardar/iniciar.");
 
             if (isSilent)
             {
-                // Em arranque silencioso/minimizado, aguarda o serviço em segundo plano sem abrir nenhuma janela na tela
+                // Em arranque silencioso/minimizado (ex.: boot do Windows ou pós-update), aguarda o serviço em segundo plano sem abrir janelas na tela
                 for (var i = 0; i < 30 && !IsRunning(); i++)
                 {
                     if (i % 3 == 0)
@@ -91,7 +91,17 @@ public static class WindowsServiceGuard
         try
         {
             using var controller = new ServiceController(WindowsServiceConfig.ServiceName);
-            controller.Start();
+            if (controller.Status == ServiceControllerStatus.StopPending)
+            {
+                controller.WaitForStatus(ServiceControllerStatus.Stopped, ServiceWaitTimeout);
+                controller.Refresh();
+            }
+
+            if (controller.Status == ServiceControllerStatus.Stopped)
+            {
+                controller.Start();
+            }
+
             controller.WaitForStatus(ServiceControllerStatus.Running, ServiceWaitTimeout);
         }
         catch (Exception ex)

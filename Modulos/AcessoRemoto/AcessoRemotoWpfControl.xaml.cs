@@ -301,7 +301,6 @@ public sealed partial class AcessoRemotoWpfControl : System.Windows.Controls.Use
                     break;
 
                 case AcessoRemotoConnectionPhase.Connecting:
-                case AcessoRemotoConnectionPhase.Reconnecting:
                     TxtStatusCategory.Text = "STATUS";
                     TxtStatusBadge.Text = "Conectando…";
                     TxtStatusBadge.Foreground = TextAmberBrush;
@@ -309,6 +308,16 @@ public sealed partial class AcessoRemotoWpfControl : System.Windows.Controls.Use
                     HeaderStatusCard.ToolTip = !string.IsNullOrWhiteSpace(snap.StatusText)
                         ? snap.StatusText
                         : "A estabelecer conexão com o servidor de suporte...";
+                    break;
+
+                case AcessoRemotoConnectionPhase.Reconnecting:
+                    TxtStatusCategory.Text = "CONEXÃO";
+                    TxtStatusBadge.Text = "Reconectando…";
+                    TxtStatusBadge.Foreground = TextAmberBrush;
+                    StatusDotContainer.Background = StatusAmberBrush;
+                    HeaderStatusCard.ToolTip = !string.IsNullOrWhiteSpace(snap.StatusText)
+                        ? snap.StatusText
+                        : "Conexão interrompida. Tentando reconectar ao servidor de suporte...";
                     break;
 
                 case AcessoRemotoConnectionPhase.Error:

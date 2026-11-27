@@ -106,9 +106,6 @@ public static class ChamadoParaGLPI
     {
         var raw = (remotoId ?? "").Trim().Replace(" ", "").Replace("-", "");
         if (raw.Length == 0)
-            raw = (settings.RemotoId ?? "").Trim().Replace(" ", "").Replace("-", "");
-
-        if (raw.Length == 0)
             return;
 
         var formatado = AcessoRemotoAgentService.FormatId(raw);
@@ -137,13 +134,9 @@ public static class ChamadoParaGLPI
 
     static void AppendLinhaAnyDeskHtml(StringBuilder sb, string anyDesk, bool anyDeskNaoSeAplica)
     {
-        string valor;
-        if (anyDeskNaoSeAplica && string.IsNullOrEmpty(anyDesk))
-            valor = "não se aplica";
-        else if (string.IsNullOrEmpty(anyDesk))
-            valor = "(não indicado)";
-        else
-            valor = anyDesk.Trim();
+        var valor = (anyDesk ?? "").Trim();
+        if (valor.Length == 0)
+            return;
 
         AppendHtmlLine(sb, "AnyDesk: " + valor);
     }

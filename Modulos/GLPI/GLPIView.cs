@@ -94,6 +94,7 @@ public sealed class GLPIView : UserControl
             return;
         }
 
+        view.PersistirContatoSalvo();
         view.Enabled = false;
         using var aguarde = new EnvioChamadoAguardeForm
         {
